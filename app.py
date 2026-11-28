@@ -1494,6 +1494,27 @@ def managed_qr_scope(user_id: int):
     )
 
 
+def shared_qr_course_ids(user_id):
+    return db.session.query(Course.id).join(CourseClass, CourseClass.course_id == Course.id).filter(
+        Course.active.is_(True), Course.owner_id != user_id,
+        CourseClass.active.is_(True), CourseClass.assigned_lecturer_id == user_id)
+
+
+def readable_qr_scope(user_id, source="all"):
+    shared = QrCode.course_id.in_(shared_qr_course_ids(user_id))
+    if source == "shared":
+        return shared
+    if source == "own":
+        return managed_qr_scope(user_id)
+    return or_(managed_qr_scope(user_id), shared)
+
+
+def qr_readable_by_user(qr, user):
+    return bool(qr and user and (qr_managed_by_user(qr, user) or (
+        qr.course_id is not None and shared_qr_course_ids(user.id).filter(
+            Course.id == qr.course_id).first() is not None)))
+
+
 def qr_managed_by_user(qr: QrCode, user: User) -> bool:
     if not qr or not user:
         return False
@@ -4253,7 +4274,12 @@ def register_routes(app):
         # Redirect các đường dẫn lưu trước đây sang Tất cả để bộ lọc phản ánh đúng danh sách.
         if selected_course_id == 0:
             return redirect(url_for("qr_page"))
-        courses = Course.query.filter_by(owner_id=user.id, active=True).order_by(Course.name).all()
+        source = request.args.get("source", "all")
+        if source not in {"all", "own", "shared"}:
+            abort(400)
+        courses = Course.query.filter(Course.active.is_(True), or_(
+            Course.owner_id == user.id, Course.id.in_(shared_qr_course_ids(user.id))
+        )).order_by(Course.name, Course.id).all()
         selected_course = None
         if selected_course_id is not None and selected_course_id < 0:
             abort(404)
@@ -4261,7 +4287,7 @@ def register_routes(app):
             selected_course = next((c for c in courses if c.id == selected_course_id), None)
             if not selected_course:
                 abort(403)
-        all_qrs = (QrCode.query.filter(managed_qr_scope(user.id), QrCode.active.is_(True))
+        all_qrs = (QrCode.query.filter(readable_qr_scope(user.id, source), QrCode.active.is_(True))
                    .order_by(QrCode.created_at.desc()).all())
         # Bộ lọc kho QR chỉ liệt kê môn còn QR đang hoạt động.
         # Không thay đổi danh mục môn học hoặc liên kết gán học liệu.
@@ -4276,6 +4302,8 @@ def register_routes(app):
         # Đồng bộ tên QR theo đúng tiêu đề nguồn hiện tại: video hoặc playlist.
         title_changed = False
         for existing_qr in all_qrs:
+            if not qr_managed_by_user(existing_qr, user):
+                continue
             if existing_qr.is_playlist:
                 if existing_qr.playlist and existing_qr.playlist.title:
                     exact_title = existing_qr.playlist.title[:255]
@@ -4292,7 +4320,7 @@ def register_routes(app):
 
         qr_needs_review = set()
         for q in qrs:
-            if q.course_id and not q.is_playlist:
+            if qr_managed_by_user(q, user) and q.course_id and not q.is_playlist:
                 target = active_video_for_qr(q)
                 if target and (not video_accessible_to_lecturer(target, user) or
                                not CourseVideo.query.filter_by(course_id=q.course_id, video_id=target.id).first()):
@@ -4307,6 +4335,8 @@ def register_routes(app):
             "qr.html", qr_needs_review=qr_needs_review, qrs=qrs, videos=videos, courses=courses,
             replacement_playlists=replacement_playlists,
             selected_course=selected_course, selected_course_id=selected_course_id,
+            source=source, managed_qr_ids={q.id for q in qrs if qr_managed_by_user(q, user)},
+            own_qr_count=QrCode.query.filter(managed_qr_scope(user.id), QrCode.active.is_(True)).count(),
             total_qrs=len(all_qrs),
             # Các QR đã ngừng sử dụng vẫn được giữ trong PostgreSQL để tra cứu lịch sử,
             # nhưng không được tính vào tổng QR hiện có trên giao diện.
@@ -4640,7 +4670,7 @@ def register_routes(app):
     def qr_png(qr_id):
         qr = db.session.get(QrCode, qr_id) or abort(404)
         user = current_user()
-        if not qr_managed_by_user(qr, user):
+        if not qr_readable_by_user(qr, user):
             abort(403)
         if not qr.active:
             abort(404)
@@ -4664,17 +4694,20 @@ def register_routes(app):
             abort(400)
         if selected is not None and selected < 0:
             abort(404)
+        source = request.args.get("source", "all")
+        if source not in {"all", "own", "shared"}:
+            abort(400)
         course = None
         if selected and selected > 0:
             course = db.session.get(Course, selected) or abort(404)
-            if not course.active or not course_owned_by_user(course, user):
+            if not course.active or not (course_owned_by_user(course, user) or shared_qr_course_ids(user.id).filter(Course.id == course.id).first()):
                 abort(403)
-        qry = QrCode.query.filter(managed_qr_scope(user.id), QrCode.active.is_(True))
+        qry = QrCode.query.filter(readable_qr_scope(user.id, source), QrCode.active.is_(True))
         if selected is not None:
             qry = qry.filter(QrCode.course_id == selected if selected > 0 else QrCode.course_id.is_(None))
         qrs = qry.order_by(QrCode.course_id, QrCode.created_at, QrCode.id).all()
         if request.headers.get("Accept") == "application/json":
-            return jsonify({"ok": True, "files": [{"id": q.id} for q in qrs]})
+            return jsonify({"ok": True, "files": [{"id": q.id, "measurable": qr_managed_by_user(q, user)} for q in qrs]})
         bio = io.BytesIO()
         used_names = set()
         with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -4709,7 +4742,7 @@ def register_routes(app):
         preview_mode = bool(
             request.args.get("preview") == "1"
             and signed_in_user
-            and (signed_in_user.role == "admin" or qr_managed_by_user(qr, signed_in_user))
+            and (signed_in_user.role == "admin" or qr_readable_by_user(qr, signed_in_user))
         )
         tracking_enabled = not preview_mode
 
