@@ -1050,6 +1050,8 @@ def ensure_research_comparison_schema():
         "measurement_qr_ids": "TEXT NOT NULL DEFAULT '[]'",
         "measurement_saved_qr_ids": "TEXT NOT NULL DEFAULT '[]'",
         "measurement_pending_qr_ids": "TEXT NOT NULL DEFAULT '[]'",
+        "measurement_course_breakdown": "TEXT NOT NULL DEFAULT '{}'",
+        "measurement_action_log": "TEXT NOT NULL DEFAULT '[]'",
         "measurement_download_style": "VARCHAR(20)",
         "auto_discovered": "BOOLEAN NOT NULL DEFAULT FALSE",
         "measurement_save_method": "VARCHAR(32)",
@@ -1106,6 +1108,92 @@ def research_pending_qr_ids(pair):
         return set()
 
 
+def research_action_log(pair):
+    try:
+        data = json.loads(pair.measurement_action_log or "[]")
+        return data if isinstance(data, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def merge_research_actions(pair):
+    """Merge idempotent UI action IDs, not network requests or synthetic events."""
+    if pair.measurement_start_source != "ui_shared":
+        return False
+    try:
+        incoming = json.loads(request.form.get("research_actions", "[]"))
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(incoming, list) or not incoming or len(incoming) > 2000:
+        return False
+    existing = {x["id"]: x for x in research_action_log(pair) if isinstance(x, dict) and "id" in x}
+    for item in incoming:
+        if not isinstance(item, dict):
+            continue
+        ident, label, stamp = item.get("id"), item.get("label"), item.get("at")
+        if not isinstance(ident, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", ident):
+            continue
+        if not isinstance(label, str) or not label or len(label) > 160 or type(stamp) is not int:
+            continue
+        existing.setdefault(ident, {"id": ident, "label": label, "at": stamp})
+    if not existing or len(existing) > 2000:
+        return False
+    actions = sorted(existing.values(), key=lambda x: x["at"])
+    pair.measurement_action_log = json.dumps(actions, ensure_ascii=False)
+    pair.measurement_operations = len(actions)
+    return True
+
+
+def research_linked_qr_ids(pair):
+    return set(research_created_qr_ids(pair)) | set(research_saved_qr_ids(pair))
+
+
+def research_rows_with_live_qrs(pairs):
+    """Exclude observations whose original measured workload no longer exists.
+
+    Keep manual-only rows and legacy observations without identifiable QR IDs.
+    Never prorate elapsed time or operations for a partly deleted batch.
+    """
+    ids = set().union(*(research_linked_qr_ids(p) for p in pairs))
+    live = set()
+    ordered = sorted(ids)
+    for start in range(0, len(ordered), 500):
+        live.update(qid for (qid,) in db.session.query(QrCode.id).filter(
+            QrCode.id.in_(ordered[start:start+500]), QrCode.active.is_(True)).all())
+    return [p for p in pairs if research_linked_qr_ids(p).issubset(live)]
+
+
+def reconcile_deleted_qr_measurements(qr_ids):
+    """Remove fully deleted workloads and invalidate partly deleted workloads."""
+    deleted = set(qr_ids)
+    affected = set()
+    for pair in ResearchComparisonPair.query.filter(
+        ResearchComparisonPair.measurement_started_at.isnot(None)).all():
+        linked = research_linked_qr_ids(pair)
+        if not linked.intersection(deleted):
+            continue
+        affected.add(pair.id)
+        remaining = QrCode.query.filter(
+            QrCode.id.in_(linked - deleted), QrCode.active.is_(True)).first()
+        if remaining is None:
+            db.session.delete(pair)
+        else:
+            pair.active = False
+            pair.void_reason = "Đã xóa một phần QR của lượt đo; không còn đủ khối lượng đối chứng."
+    if session.get("research_measurement_id") in affected:
+        session.pop("research_measurement_id", None)
+        session.pop("research_measurement_nonce", None)
+    return len(affected)
+
+
+def research_course_breakdown(pair):
+    try:
+        data = json.loads(pair.measurement_course_breakdown or "{}")
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
 def record_research_qr_creation(course_id, lecturer_id, kind, qr_id=None):
     """Lưu QR mới đúng môn và giảng viên; giữ phân loại theo cách tải thực tế.
 
@@ -1117,6 +1205,61 @@ def record_research_qr_creation(course_id, lecturer_id, kind, qr_id=None):
     if not has_request_context() or not qr_id or session.get("user_id") != lecturer_id:
         return
     pair = active_research_measurement(lecturer_id)
+    shared = request.form.get("research_shared") == "1" and request.endpoint in {
+        "create_video_qr_from_library", "create_playlist_qr_from_library",
+        "bulk_create_selected_video_qrs", "bulk_create_playlist_qrs_from_library",
+    }
+    if shared:
+        course = db.session.get(Course, course_id)
+        if not course or course.owner_id != lecturer_id or not course.active:
+            return
+        if not pair or not research_course_breakdown(pair):
+            lecturer = db.session.get(User, lecturer_id)
+            now = utcnow()
+            elapsed = request.form.get("research_elapsed_ms", type=float)
+            valid = elapsed is not None and 0 <= elapsed <= 7200000
+            start = now - timedelta(milliseconds=elapsed) if valid else now
+            pair = ResearchComparisonPair(
+                pair_code="TN" + secrets.token_hex(8).upper(),
+                lecturer_id=lecturer_id, course_id=course_id,
+                lecturer_name_snapshot=(lecturer.name or lecturer.email or "")[:255],
+                course_name_snapshot=course.name[:255],
+                task_kind="QR_TUNG_VIDEO_PLAYLIST", video_count=0, playlist_count=0,
+                playlist_video_count=0, qr_count=0, manual_operations=0, manual_seconds=0.0,
+                auto_discovered=True, measurement_started_at=start,
+                measurement_start_source="ui_shared" if valid else "server_fallback",
+                measurement_operations=max(1, min(100000, request.form.get("research_ops", type=int) or 1)),
+            )
+            db.session.add(pair)
+            db.session.flush()
+            session["research_measurement_id"] = pair.id
+            session["research_measurement_nonce"] = secrets.token_hex(12)
+        merge_research_actions(pair)
+        known = research_created_qr_ids(pair)
+        if qr_id in known:
+            return
+        breakdown = research_course_breakdown(pair)
+        entry = breakdown.setdefault(str(course_id), {"name": course.name, "qr": 0})
+        entry["qr"] += 1
+        pair.measurement_course_breakdown = json.dumps(breakdown, ensure_ascii=False)
+        if len(breakdown) > 1:
+            # Giữ khóa ngoại môn đầu tiên để tương thích CSDL cũ NOT NULL.
+            # Phạm vi lượt đo thực tế nằm trong measurement_course_breakdown.
+            pair.course_name_snapshot = "Nhiều học phần/mô đun"
+        known.append(qr_id)
+        pair.measurement_qr_ids = json.dumps(known)
+        pair.qr_count = len(known)
+        if kind == "playlist":
+            pair.playlist_count += 1
+            pair.measurement_single_playlists += 1
+            pair.playlist_video_count += PlaylistVideo.query.filter_by(
+                playlist_id=db.session.get(QrCode, qr_id).playlist_id).count()
+        else:
+            pair.video_count += 1
+            pair.measurement_single_videos += 1
+            if request.endpoint == "bulk_create_selected_video_qrs":
+                pair.measurement_bulk_videos += 1
+        return
     if not pair or pair.course_id != course_id:
         pair = ResearchComparisonPair.query.filter_by(lecturer_id=lecturer_id, course_id=course_id, active=True, measurement_finished_at=None).filter(ResearchComparisonPair.measurement_started_at.isnot(None)).order_by(ResearchComparisonPair.id.desc()).first()
     if not pair and request.method == "POST" and request.endpoint in {
@@ -1179,8 +1322,17 @@ def research_measurement_complete_qrs(pair):
     ids = research_created_qr_ids(pair)
     if len(ids) != pair.qr_count:
         return False
-    qrs = QrCode.query.filter(QrCode.id.in_(ids), QrCode.active.is_(True),
-                              QrCode.course_id == pair.course_id).all()
+    qrs = QrCode.query.filter(QrCode.id.in_(ids), QrCode.active.is_(True)).all()
+    breakdown = research_course_breakdown(pair)
+    if breakdown:
+        actual = {}
+        for q in qrs:
+            key = str(q.course_id)
+            actual[key] = actual.get(key, 0) + 1
+        if actual != {k: v["qr"] for k, v in breakdown.items()}:
+            return False
+    elif any(q.course_id != pair.course_id for q in qrs):
+        return False
     return (
         len(qrs) == len(ids)
         and sum(not q.is_playlist for q in qrs) == pair.video_count
@@ -4350,7 +4502,9 @@ def register_routes(app):
         if not qr.active:
             flash("Mã QR này đã được xóa khỏi danh sách sử dụng.", "info")
             return redirect(qr_action_destination(qr))
+        ensure_research_comparison_schema()
         qr.active = False
+        reconcile_deleted_qr_measurements([qr.id])
         # Gỡ liên kết hiện hành để video trong môn học/ mô đun có thể tạo một QR mới nếu cần.
         for link in CourseVideo.query.filter_by(qr_id=qr.id).all():
             link.qr_id = None
@@ -4429,11 +4583,26 @@ def register_routes(app):
                                   QrCode.course_id == course.id).all()
         qr_ids = [q.id for q in qrs]
         qr_set = set(qr_ids)
-        pairs = ResearchComparisonPair.query.filter_by(course_id=course.id).all()
+        pairs = ResearchComparisonPair.query.filter(or_(ResearchComparisonPair.course_id == course.id,
+            ResearchComparisonPair.lecturer_id == user.id)).all()
         removed_pairs = 0
         removed_pair_ids = set()
         for pair in pairs:
             linked = set(research_created_qr_ids(pair)) | set(research_saved_qr_ids(pair))
+            breakdown = research_course_breakdown(pair)
+            if len(breakdown) > 1 and linked.intersection(qr_set):
+                remaining = QrCode.query.filter(
+                    QrCode.id.in_(linked - qr_set), QrCode.active.is_(True)).first()
+                if remaining is None:
+                    db.session.delete(pair)
+                    removed_pairs += 1
+                else:
+                    pair.active = False
+                    pair.void_reason = "Đã xóa QR một môn trong lượt đo chung; không thể tách thời gian/thao tác."
+                removed_pair_ids.add(pair.id)
+                continue
+            if pair.course_id != course.id:
+                continue
             if linked.intersection(qr_set) or (
                 pair.measurement_started_at is not None
                 or pair.measurement_finished_at is not None
@@ -5788,6 +5957,7 @@ def register_routes(app):
                     candidates = ResearchComparisonPair.query.filter(*criteria).order_by(
                         ResearchComparisonPair.measurement_finished_at.desc(),
                         ResearchComparisonPair.id.desc()).all()
+                    candidates = [p for p in candidates if len(research_course_breakdown(p)) <= 1]
                     existing = None
                     if explicit_id:
                         existing = db.session.get(ResearchComparisonPair, explicit_id)
@@ -5854,6 +6024,7 @@ def register_routes(app):
         # Không dùng thời gian backend của các ExperimentRun cũ để kết luận nghiệm thu.
         all_research_pairs = ResearchComparisonPair.query.order_by(
             ResearchComparisonPair.created_at.desc(), ResearchComparisonPair.id.desc()).all()
+        all_research_pairs = research_rows_with_live_qrs(all_research_pairs)
         paired_groups, paired_totals = pair_metrics(all_research_pairs)
         research_pairs = all_research_pairs
         # Trong khi chưa tải/lưu đủ QR, bảng vẫn phải hiện rõ lượt vừa
@@ -5979,6 +6150,8 @@ def register_routes(app):
             research_pairs=research_pairs, web_only_pairs=web_only_pairs,
             user_confirmed_count=len(user_confirmed_pairs),
             pending_measurements=pending_measurements,
+            shared_course_breakdowns={p.id: research_course_breakdown(p) for p in research_pairs},
+            action_logs={p.id: research_action_log(p) for p in research_pairs},
             paired_groups=paired_groups, paired_totals=paired_totals,
             summary_groups=summary_groups,
             pair_kinds=RESEARCH_PAIR_KINDS, normalize_pair_kind=normalize_kind,
@@ -6002,6 +6175,8 @@ def register_routes(app):
             "active": True, "id": pair.id, "code": pair.pair_code,
             "nonce": session.get("research_measurement_nonce", ""),
             "course_id": pair.course_id, "kind": normalize_kind(pair.task_kind),
+            "shared": bool(research_course_breakdown(pair)),
+            "actions": research_action_log(pair),
             "expected": pair.qr_count, "created": len(created_qrs),
             "saved": confirmed_count,
             "remaining": max(0, pair.qr_count - confirmed_count),
@@ -6032,7 +6207,7 @@ def register_routes(app):
                 continue
             ids = research_pending_qr_ids(pair) & set(research_created_qr_ids(pair))
             ids -= set(research_saved_qr_ids(pair))
-            pending[style].update(i for i in ids if i in active_ids and active_ids[i] == pair.course_id)
+            pending[style].update(i for i in ids if i in active_ids and (str(active_ids[i]) in research_course_breakdown(pair) or active_ids[i] == pair.course_id))
         bulk = sorted(pending["bulk"])
         items = [{"style": "bulk", "ids": bulk[i:i+1000]} for i in range(0, len(bulk), 1000)]
         items.extend({"style": "row", "ids": [i]} for i in sorted(pending["row"] - pending["bulk"]))
@@ -6137,7 +6312,8 @@ def register_routes(app):
         value = request.form.get("operations_count", type=int)
         if value is None or value < 0 or value > 100000:
             abort(400)
-        pair.measurement_operations = max(pair.measurement_operations or 0, value)
+        if not merge_research_actions(pair) and not research_action_log(pair):
+            pair.measurement_operations = max(pair.measurement_operations or 0, value)
         pair.updated_at = utcnow()
         db.session.commit()
         return jsonify({"ok": True, "operations": pair.measurement_operations})
@@ -6194,7 +6370,8 @@ def register_routes(app):
             saved = set(research_saved_qr_ids(pair))
             matched = [qid for qid in posted if qid in created and qid not in claimed
                        and qid not in saved and qid in qr_map
-                       and qr_map[qid].course_id == pair.course_id]
+                       and (str(qr_map[qid].course_id) in research_course_breakdown(pair)
+                            or qr_map[qid].course_id == pair.course_id)]
             if matched:
                 groups.append((pair, created, matched))
                 claimed.update(matched)
@@ -6296,10 +6473,11 @@ def register_routes(app):
                 **result, "message": "Không trộn tải từng dòng và tải tất cả trong cùng một lượt đo."
             }
         pair.measurement_download_style = style
+        merge_research_actions(pair)
         if method == "not_verified":
             pair.measurement_pending_qr_ids = json.dumps(sorted(research_pending_qr_ids(pair) | set(matched)))
             reported_ops = request.form.get("operations_count", type=int)
-            if reported_ops is not None and 0 < reported_ops <= 100000:
+            if not research_action_log(pair) and reported_ops is not None and 0 < reported_ops <= 100000:
                 pair.measurement_operations = max(
                     pair.measurement_operations or 0, reported_ops
                 )
@@ -6322,7 +6500,7 @@ def register_routes(app):
         if method == "manual_confirmed":
             pair.measurement_save_method = "manual_confirmed"
         reported_ops = request.form.get("operations_count", type=int)
-        if reported_ops is not None and 0 < reported_ops <= 100000:
+        if not research_action_log(pair) and reported_ops is not None and 0 < reported_ops <= 100000:
             pair.measurement_operations = max(pair.measurement_operations or 0, reported_ops)
         pair.updated_at = utcnow()
         complete = set(saved) == set(created)
