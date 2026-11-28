@@ -41,9 +41,17 @@
     const link=event.target.closest('nav a');
     if(!link)return;
     const path=new URL(link.href,location.href).pathname;
+    if(link.closest('.pagination')){
+      if(link.closest('.page-item.disabled,.page-item.active'))return;
+      const dest=new URL(link.href,location.href);
+      const kind=dest.hash==='#playlists'?'playlist':'video';
+      track('Chuyển trang '+kind+' '+(dest.searchParams.get(kind==='playlist'?'p_page':'v_page')||'1'));
+      return;
+    }
+    if(!link.closest('.navbar'))return;
     if(path==='/videos'){
       if(active)addOperation('Mở Kho video học liệu');
-      else if(!api.id){draft=null;trackDraft('Mở Kho video học liệu');}
+      else trackDraft('Mở Kho video học liệu');
     }else if(path==='/qr'&&active)addOperation('Mở Mã QR động');
   },true);
   // An error response is not a valid continuation of a draft.
@@ -271,16 +279,17 @@
     // Gán môn không tạo bản ghi đo riêng; bản nháp đi cùng tới lần tạo QR.
   },true);
 
-  // Chỉ đếm các thao tác trong Web App khi một cặp đo đã được giao và khởi động.
+  function rowTitle(el){return el.closest('tr.library-target-row')?.querySelector('td:nth-child(2) .fw-semibold')?.textContent.trim()||'Học liệu';}
+  // Chỉ đếm hành động thật; không xóa bản nháp khi phân trang hoặc lọc.
   document.addEventListener('click',event=>{
     if(!event.isTrusted)return;
     const target=event.target.closest('button,a');
     if(target && !target.disabled && !target.closest('[data-unassign-scope],.research-qr-confirm-button,.research-qr-confirm-cancel')){
-      const relevant=target.closest('#playlistBulkActions,#assignVideoForm,.course-picker,.video-qr-actions,.playlist-qr-actions,.qr-course-actions') ||
+      const relevant=target.closest('#playlistBulkActions,#assignVideoForm,#playlistLibraryFilterForm,#videoLibraryFilterForm,.course-picker,.video-qr-actions,.playlist-qr-actions,.qr-course-actions') ||
         target.matches('a[data-research-inventory-zip],a.qr-save-picker,a.video-qr-download,a.playlist-qr-download');
       if(relevant){
         const download=target.matches('a[data-research-inventory-zip],a.qr-save-picker,a.video-qr-download,a.playlist-qr-download,#playlistBulkDownloadQr,button[formaction*="download-selected"]');
-        if(active||!download)track(target.matches('.course-picker-toggle')?'Mở danh sách môn học':target.textContent.trim().replace(/\s+/g,' ')||'Thao tác QR');
+        if(active||!download)track(target.matches('.course-picker-toggle')?'Mở danh sách môn học – '+rowTitle(target):target.textContent.trim().replace(/\s+/g,' ')||'Thao tác QR');
       }
     }
     const inventoryZip=event.target.closest('a[data-research-inventory-zip]');
@@ -311,7 +320,7 @@
   document.addEventListener('change',event=>{
     if(event.isTrusted && event.target.matches('#playlistBulkCourse,#assignVideoForm select,.playlist-bulk-check,.video-check,#selectAllPlaylists,#selectAllVideos,.playlist-course-check,.video-course-check')){
       const el=event.target;
-      const label=el.matches('.playlist-course-check,.video-course-check')?(el.checked?'Gán môn: ':'Bỏ gán môn: ')+(el.closest('label')?.textContent.trim()||el.value):el.type==='checkbox'?(el.checked?'Tích chọn học liệu':'Bỏ tích học liệu'):'Chọn môn: '+(el.selectedOptions?.[0]?.textContent.trim()||'');
+      const label=el.matches('.playlist-course-check,.video-course-check')?(el.checked?'Gán môn: ':'Bỏ gán môn: ')+(el.closest('label')?.textContent.trim()||el.value)+' – '+rowTitle(el):el.type==='checkbox'?(el.checked?'Tích chọn học liệu':'Bỏ tích học liệu'):'Chọn môn: '+(el.selectedOptions?.[0]?.textContent.trim()||'');
       track(label);
     }
   },true);
