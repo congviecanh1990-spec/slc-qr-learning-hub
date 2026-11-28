@@ -1144,6 +1144,48 @@ def merge_research_actions(pair):
     return True
 
 
+def research_linked_qr_ids(pair):
+    return set(research_created_qr_ids(pair)) | set(research_saved_qr_ids(pair))
+
+
+def research_rows_with_live_qrs(pairs):
+    """Exclude observations whose original measured workload no longer exists.
+
+    Keep manual-only rows and legacy observations without identifiable QR IDs.
+    Never prorate elapsed time or operations for a partly deleted batch.
+    """
+    ids = set().union(*(research_linked_qr_ids(p) for p in pairs))
+    live = set()
+    ordered = sorted(ids)
+    for start in range(0, len(ordered), 500):
+        live.update(qid for (qid,) in db.session.query(QrCode.id).filter(
+            QrCode.id.in_(ordered[start:start+500]), QrCode.active.is_(True)).all())
+    return [p for p in pairs if research_linked_qr_ids(p).issubset(live)]
+
+
+def reconcile_deleted_qr_measurements(qr_ids):
+    """Remove fully deleted workloads and invalidate partly deleted workloads."""
+    deleted = set(qr_ids)
+    affected = set()
+    for pair in ResearchComparisonPair.query.filter(
+        ResearchComparisonPair.measurement_started_at.isnot(None)).all():
+        linked = research_linked_qr_ids(pair)
+        if not linked.intersection(deleted):
+            continue
+        affected.add(pair.id)
+        remaining = QrCode.query.filter(
+            QrCode.id.in_(linked - deleted), QrCode.active.is_(True)).first()
+        if remaining is None:
+            db.session.delete(pair)
+        else:
+            pair.active = False
+            pair.void_reason = "Đã xóa một phần QR của lượt đo; không còn đủ khối lượng đối chứng."
+    if session.get("research_measurement_id") in affected:
+        session.pop("research_measurement_id", None)
+        session.pop("research_measurement_nonce", None)
+    return len(affected)
+
+
 def research_course_breakdown(pair):
     try:
         data = json.loads(pair.measurement_course_breakdown or "{}")
@@ -4460,7 +4502,9 @@ def register_routes(app):
         if not qr.active:
             flash("Mã QR này đã được xóa khỏi danh sách sử dụng.", "info")
             return redirect(qr_action_destination(qr))
+        ensure_research_comparison_schema()
         qr.active = False
+        reconcile_deleted_qr_measurements([qr.id])
         # Gỡ liên kết hiện hành để video trong môn học/ mô đun có thể tạo một QR mới nếu cần.
         for link in CourseVideo.query.filter_by(qr_id=qr.id).all():
             link.qr_id = None
@@ -4547,8 +4591,14 @@ def register_routes(app):
             linked = set(research_created_qr_ids(pair)) | set(research_saved_qr_ids(pair))
             breakdown = research_course_breakdown(pair)
             if len(breakdown) > 1 and linked.intersection(qr_set):
-                pair.active = False
-                pair.void_reason = "Đã xóa QR một môn trong lượt đo chung; không thể tách thời gian/thao tác."
+                remaining = QrCode.query.filter(
+                    QrCode.id.in_(linked - qr_set), QrCode.active.is_(True)).first()
+                if remaining is None:
+                    db.session.delete(pair)
+                    removed_pairs += 1
+                else:
+                    pair.active = False
+                    pair.void_reason = "Đã xóa QR một môn trong lượt đo chung; không thể tách thời gian/thao tác."
                 removed_pair_ids.add(pair.id)
                 continue
             if pair.course_id != course.id:
@@ -5974,6 +6024,7 @@ def register_routes(app):
         # Không dùng thời gian backend của các ExperimentRun cũ để kết luận nghiệm thu.
         all_research_pairs = ResearchComparisonPair.query.order_by(
             ResearchComparisonPair.created_at.desc(), ResearchComparisonPair.id.desc()).all()
+        all_research_pairs = research_rows_with_live_qrs(all_research_pairs)
         paired_groups, paired_totals = pair_metrics(all_research_pairs)
         research_pairs = all_research_pairs
         # Trong khi chưa tải/lưu đủ QR, bảng vẫn phải hiện rõ lượt vừa
