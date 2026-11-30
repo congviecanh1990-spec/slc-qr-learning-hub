@@ -33,7 +33,7 @@ from models import (
     db, User, OAuthAccount, YouTubeChannel, Playlist, Video, PlaylistVideo, Course, CourseVideo, CoursePlaylist, ClassGroup,
     SchoolClass, Student, ClassEnrollment, CourseClass, Participant, QrCode, QrTargetHistory, ScanLog, WatchSession, WatchEvent,
     HubSubscription, HubEvent, ErrorLog, ExperimentRun, ResearchComparisonPair, FunctionalTestRun,
-    ResearchSetting, SurveyResult, ConnectedGoogleAccount, HomeroomChange, EditHistory, CourseTransfer, CourseClassTransfer, YouTubeSyncJob, utcnow
+    ResearchSetting, SurveyResult, ConnectedGoogleAccount, HomeroomChange, EditHistory, CourseTransfer, CourseClassTransfer, CourseQrShare, YouTubeSyncJob, utcnow
 )
 from security import encrypt_json, decrypt_json
 from analytics_excel import make_analytics_workbook
@@ -1495,9 +1495,13 @@ def managed_qr_scope(user_id: int):
 
 
 def shared_qr_course_ids(user_id):
-    return db.session.query(Course.id).join(CourseClass, CourseClass.course_id == Course.id).filter(
-        Course.active.is_(True), Course.owner_id != user_id,
+    # Explicit grants work even when the recipient has a separate course and class.
+    explicit = db.session.query(CourseQrShare.course_id).filter(CourseQrShare.lecturer_id == user_id)
+    assigned = db.session.query(CourseClass.course_id).filter(
         CourseClass.active.is_(True), CourseClass.assigned_lecturer_id == user_id)
+    return db.session.query(Course.id).filter(
+        Course.active.is_(True), Course.owner_id != user_id,
+        or_(Course.id.in_(explicit), Course.id.in_(assigned)))
 
 
 def readable_qr_scope(user_id, source="all"):
@@ -3462,8 +3466,12 @@ def register_routes(app):
                               .order_by(User.name, User.email).all() if user.role == "admin" else [])
         transfer_history = (CourseTransfer.query.order_by(CourseTransfer.created_at.desc(), CourseTransfer.id.desc())
                             .limit(15).all() if user.role == "admin" else [])
+        share_lecturers = User.query.filter(User.role.in_(["admin", "lecturer"]),
+            User.profile_completed.is_(True)).order_by(User.name, User.id).all()
+        received_qr_courses = Course.query.filter(Course.id.in_(shared_qr_course_ids(user.id))).order_by(Course.name, Course.id).all()
         return render_template(
             "courses.html",
+            share_lecturers=share_lecturers, received_qr_courses=received_qr_courses,
             courses=courses,
             transfer_courses=transfer_courses, transfer_lecturers=transfer_lecturers,
             transfer_history=transfer_history, assigned_links=assigned_links,
@@ -3472,6 +3480,32 @@ def register_routes(app):
             available_playlists=available_playlists,
             available_school_classes=available_school_classes,
         )
+
+    @app.post("/courses/<int:course_id>/qr-share")
+    @login_required
+    def set_course_qr_shares(course_id):
+        user = current_user()
+        course = Course.query.filter_by(id=course_id, active=True).with_for_update().first_or_404()
+        if user.role != "admin" and course.owner_id != user.id:
+            abort(403)
+        raw = request.form.getlist("lecturer_ids")
+        if any(not x.isdecimal() or len(x) > 10 for x in raw):
+            abort(400)
+        selected = {int(x) for x in raw}
+        selected.discard(course.owner_id)
+        valid = {u.id for u in User.query.filter(User.id.in_(selected),
+            User.role.in_(["admin", "lecturer"]), User.profile_completed.is_(True)).all()}
+        if valid != selected:
+            flash("Danh sách giảng viên không hợp lệ. Quyền chia sẻ chưa thay đổi.", "warning")
+            return redirect(url_for("courses_page") + f"#course-{course_id}")
+        existing = {g.lecturer_id: g for g in CourseQrShare.query.filter_by(course_id=course.id).all()}
+        for lecturer_id in existing.keys() - selected:
+            db.session.delete(existing[lecturer_id])
+        for lecturer_id in selected - existing.keys():
+            db.session.add(CourseQrShare(course_id=course.id, lecturer_id=lecturer_id, granted_by=user.id))
+        db.session.commit()
+        flash(f"Đã lưu chia sẻ QR môn ‘{course.name}’ cho {len(selected)} giảng viên. Không thay đổi môn học, lớp hoặc học liệu gốc.", "success")
+        return redirect(url_for("courses_page") + f"#course-{course_id}")
 
     @app.post("/admin/courses/transfer")
     @login_required
