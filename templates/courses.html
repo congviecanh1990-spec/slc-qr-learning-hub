@@ -30,7 +30,7 @@
   <div class="card-header fw-bold">Danh sách môn học/ mô đun đã tạo</div>
   <div class="table-responsive" style="overflow:visible">
     <table class="table table-hover align-middle mb-0">
-      <thead><tr><th>Môn học/ mô đun</th><th>Bộ môn – Khoa</th><th>Video của MH/MĐ</th><th>Playlist của MH/MĐ</th><th>Số lớp</th><th style="min-width:210px">Lớp của MH/MĐ</th><th>Chỉnh sửa</th>{% if me.role == 'admin' %}<th style="min-width:220px">Bàn giao cho GV khác</th>{% endif %}</tr></thead>
+      <thead><tr><th>Môn học/ mô đun</th><th>Bộ môn – Khoa</th><th>Video của MH/MĐ</th><th>Playlist của MH/MĐ</th><th>Số lớp</th><th style="min-width:210px">Lớp của MH/MĐ</th><th>Chỉnh sửa</th><th style="min-width:180px">Chia sẻ mã QR</th>{% if me.role == 'admin' %}<th style="min-width:220px">Bàn giao cho GV khác</th>{% endif %}</tr></thead>
       <tbody>
       {% for c in courses %}
         {% set ns = namespace(video_qr=0, playlist_total=0, playlist_qr=0, class_total=0) %}
@@ -73,6 +73,24 @@
               <label class="small fw-bold">Khoa QL bộ môn</label><input class="form-control form-control-sm mb-2" name="faculty_name" value="{{ c.faculty_name or c.unit_name or '' }}" list="faculty-options" required maxlength="255">
               <button class="btn btn-primary btn-sm">Lưu thông tin</button>
             </form></details>{% else %}<span class="small text-muted">GV chủ môn quản lý</span>{% endif %}</td>
+          <td>
+            {% if me.role == 'admin' or c.owner_id == me.id %}
+            {% set granted_ids = c.qr_shares|map(attribute='lecturer_id')|list %}
+            <form method="post" action="{{ url_for('set_course_qr_shares', course_id=c.id) }}" class="d-grid gap-1">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <div class="dropdown">
+                <button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle w-100" data-bs-toggle="dropdown" data-bs-auto-close="outside">Chọn giảng viên</button>
+                <div class="dropdown-menu p-2 shadow" style="max-height:260px;overflow-y:auto;min-width:240px">
+                  {% for gv in share_lecturers if gv.id != c.owner_id %}
+                  <label class="dropdown-item"><input type="checkbox" class="form-check-input me-2" name="lecturer_ids" value="{{ gv.id }}" {{ 'checked' if gv.id in granted_ids else '' }}>{{ gv.name or gv.email }}{% if gv.lecturer_code %} ({{ gv.lecturer_code }}){% endif %}</label>
+                  {% else %}<span class="small text-muted">Chưa có giảng viên khác.</span>{% endfor %}
+                </div>
+              </div>
+              <button type="submit" class="btn btn-outline-primary btn-sm">Lưu chia sẻ QR</button>
+            </form>
+            <div class="small text-muted mt-1">{% if granted_ids %}Đã chia sẻ: {% for g in c.qr_shares %}{{ g.lecturer.name or g.lecturer.email }}{% if not loop.last %}, {% endif %}{% endfor %}{% else %}Chưa chia sẻ trực tiếp{% endif %}</div>
+            {% endif %}
+          </td>
           {% if me.role == 'admin' %}
           <td>
             {% set active_classes = c.school_class_links|selectattr('active')|list %}
@@ -92,11 +110,21 @@
           </td>
           {% endif %}
         </tr>
-      {% else %}<tr><td colspan="{{ 8 if me.role == 'admin' else 7 }}" class="text-center text-muted py-4">Chưa có môn học/ mô đun.</td></tr>{% endfor %}
+      {% else %}<tr><td colspan="{{ 9 if me.role == 'admin' else 8 }}" class="text-center text-muted py-4">Chưa có môn học/ mô đun.</td></tr>{% endfor %}
       </tbody>
     </table>
   </div>
 </div>
+{% if received_qr_courses %}
+<div class="card shadow-sm mt-4">
+  <div class="card-header fw-bold">Môn học/mô đun có QR dùng chung</div>
+  <div class="card-body small text-muted">Chỉ khai thác mã QR; không thay đổi môn học hoặc lớp đang dạy của bạn.</div>
+  <div class="table-responsive"><table class="table table-sm align-middle mb-0">
+    <thead><tr><th>Môn học/mô đun</th><th>Giảng viên chủ quản</th><th>Thao tác</th></tr></thead>
+    <tbody>{% for c in received_qr_courses %}<tr><td>{{ c.name }}</td><td>{{ c.owner.name or c.owner.email }}</td><td><a class="btn btn-outline-primary btn-sm" href="{{ url_for('qr_page', source='shared', course_id=c.id) }}">Xem QR dùng chung</a></td></tr>{% endfor %}</tbody>
+  </table></div>
+</div>
+{% endif %}
 {% if assigned_links is defined and assigned_links %}
 <div class="card shadow-sm mt-4">
   <div class="card-header fw-bold">MH/MĐ được bàn giao theo lớp</div>
