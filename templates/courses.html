@@ -30,7 +30,7 @@
   <div class="card-header fw-bold">Danh sách môn học/ mô đun đã tạo</div>
   <div class="table-responsive" style="overflow:visible">
     <table class="table table-hover align-middle mb-0">
-      <thead><tr><th>Môn học/ mô đun</th><th>Bộ môn – Khoa</th><th>Video của MH/MĐ</th><th>Playlist của MH/MĐ</th><th>Số lớp</th><th style="min-width:210px">Lớp của MH/MĐ</th><th>Chỉnh sửa</th><th style="min-width:180px">Chia sẻ mã QR</th>{% if me.role == 'admin' %}<th style="min-width:220px">Bàn giao cho GV khác</th>{% endif %}</tr></thead>
+      <thead><tr><th>Môn học/ mô đun</th><th>Bộ môn – Khoa</th><th>Video của MH/MĐ</th><th>Playlist của MH/MĐ</th><th>Số lớp</th><th style="min-width:210px">Lớp của MH/MĐ</th><th>Thao tác</th><th style="min-width:180px">Chia sẻ mã QR</th>{% if me.role == 'admin' %}<th style="min-width:220px">Bàn giao cho GV khác</th>{% endif %}</tr></thead>
       <tbody>
       {% for c in courses %}
         {% set ns = namespace(video_qr=0, playlist_total=0, playlist_qr=0, class_total=0) %}
@@ -72,7 +72,12 @@
               <label class="small fw-bold">Bộ môn</label><input class="form-control form-control-sm mb-1" name="department_name" value="{{ c.department_name or '' }}" list="department-options" required maxlength="255">
               <label class="small fw-bold">Khoa QL bộ môn</label><input class="form-control form-control-sm mb-2" name="faculty_name" value="{{ c.faculty_name or c.unit_name or '' }}" list="faculty-options" required maxlength="255">
               <button class="btn btn-primary btn-sm">Lưu thông tin</button>
-            </form></details>{% else %}<span class="small text-muted">GV chủ môn quản lý</span>{% endif %}</td>
+            </form></details>
+            <form method="post" action="{{ url_for('delete_course', course_id=c.id) }}" class="mt-2" data-confirm-message="Xóa môn học/mô đun “{{ c.name }}” khỏi danh sách sử dụng? Quyền chia sẻ QR của môn sẽ bị ngừng. Mã QR đã phát hành, lịch sử quét/xem, video YouTube và lớp trong danh mục chung được giữ nguyên. Môn có lớp đã bàn giao cho GV khác không thể xóa." onsubmit="return confirm(this.dataset.confirmMessage);">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button type="submit" class="btn btn-outline-danger btn-sm text-nowrap">Xóa môn</button>
+            </form>
+            {% else %}<span class="small text-muted">GV chủ môn quản lý</span>{% endif %}</td>
           <td>
             {% if me.role == 'admin' or c.owner_id == me.id %}
             {% set granted_ids = c.qr_shares|map(attribute='lecturer_id')|list %}
