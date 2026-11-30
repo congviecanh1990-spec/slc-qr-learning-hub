@@ -14,19 +14,20 @@
 <p class="small text-muted mb-3">Tổng mã QR hiện có chỉ tính các mã còn hoạt động. QR đã xóa/ngừng sử dụng không còn xuất hiện trong kho mã QR hoặc được quét để xem học liệu, nhưng được lưu lại để bảo toàn lịch sử quét/xem phục vụ nghiên cứu.</p>
 <form method="get" action="{{ url_for('qr_page') }}" class="card card-body shadow-sm mb-4" id="qr-course-filter">
   <div class="row g-2 align-items-end">
-    <div class="col-lg-8">
+    <div class="col-lg-3"><label class="form-label fw-semibold" for="qr-source">Nguồn mã QR</label><select class="form-select" name="source" id="qr-source" onchange="document.getElementById('qr-course-id').value=''"><option value="all" {{ 'selected' if source == 'all' else '' }}>Tất cả</option><option value="own" {{ 'selected' if source == 'own' else '' }}>QR của tôi</option><option value="shared" {{ 'selected' if source == 'shared' else '' }}>QR dùng chung</option></select></div>
+    <div class="col-lg-5">
       <label class="form-label fw-semibold" for="qr-course-id">Lọc mã QR theo môn học/mô đun</label>
       <select class="form-select" id="qr-course-id" name="course_id">
         <option value="">Tất cả môn học/mô đun</option>
         {% for c in courses %}
-          <option value="{{ c.id }}" {{ 'selected' if selected_course_id == c.id else '' }}>{{ c.name }}</option>
+          <option value="{{ c.id }}" {{ 'selected' if selected_course_id == c.id else '' }}>{{ c.name }}{% if c.owner_id != me.id %} – {{ c.owner.name or c.owner.email }} (Dùng chung){% endif %}</option>
         {% endfor %}
       </select>
     </div>
     <div class="col-lg-4 d-flex gap-2 flex-wrap">
       <button class="btn btn-primary" type="submit">Lọc mã QR</button>
       {% if selected_course %}
-        <a class="btn btn-outline-secondary qr-save-picker {{ 'disabled' if not qrs else '' }}" data-research-inventory-zip="1" href="{{ url_for('qr_download_all', course_id=selected_course.id) }}" title="Tải tệp ZIP của môn học/mô đun đang chọn">Tải mã QR</a>
+        <a class="btn btn-outline-secondary qr-save-picker {{ 'disabled' if not qrs else '' }}" data-research-inventory-zip="1" href="{{ url_for('qr_download_all', course_id=selected_course.id, source=source) }}" title="Tải tệp ZIP của môn học/mô đun đang chọn">Tải mã QR</a>
       {% endif %}
     </div>
   </div>
@@ -36,8 +37,8 @@
 <div class="d-flex flex-wrap justify-content-between gap-2 align-items-center mb-3">
   <h3 class="h4 mb-0">Kho mã QR <span class="text-muted fs-6 fw-normal">({{ filtered_qr_count }} mã đang hiển thị)</span></h3>
   <div class="d-flex flex-wrap gap-2">
-    <a class="btn btn-outline-secondary btn-sm qr-save-picker {{ 'disabled' if not qrs else '' }}" data-research-inventory-zip="1" href="{{ url_for('qr_download_all', course_id=selected_course_id) if selected_course_id is not none else url_for('qr_download_all') }}" title="{{ 'Tải tất cả mã QR thuộc môn học/mô đun đang lọc' if selected_course_id is not none else 'Tải tất cả mã QR, sắp xếp theo thư mục môn học/mô đun' }}">Tải tất cả mã QR</a>
-    {% if selected_course %}
+    <a class="btn btn-outline-secondary btn-sm qr-save-picker {{ 'disabled' if not qrs else '' }}" data-research-inventory-zip="1" href="{{ url_for('qr_download_all', course_id=selected_course_id, source=source) if selected_course_id is not none else url_for('qr_download_all', source=source) }}" title="{{ 'Tải tất cả mã QR thuộc môn học/mô đun đang lọc' if selected_course_id is not none else 'Tải tất cả mã QR, sắp xếp theo thư mục môn học/mô đun' }}">Tải tất cả mã QR</a>
+    {% if selected_course and selected_course.owner_id == me.id %}
     <form method="post" action="{{ url_for('delete_course_qrs', course_id=selected_course.id) }}"
           data-confirm-message="Xóa vĩnh viễn toàn bộ mã QR của môn {{ selected_course.name }} ({{ filtered_qr_count }} mã đang hoạt động, cùng các mã cũ nếu có), lịch sử quét/xem và lượt đo liên quan? Các môn khác không bị ảnh hưởng. Không thể hoàn tác."
           onsubmit="return confirm(this.dataset.confirmMessage);">
@@ -47,10 +48,12 @@
     {% else %}
     <button type="button" class="btn btn-outline-danger btn-sm" disabled title="Hãy lọc một môn học/mô đun cụ thể trước">Xóa QR theo môn học</button>
     {% endif %}
+    {% if source != "shared" and own_qr_count %}
     <form method="post" action="{{ url_for('delete_all_qrs') }}" onsubmit="return confirm('Xóa vĩnh viễn toàn bộ mã QR thuộc phạm vi quản lý, kể cả mã cũ, cùng lịch sử quét/xem và các lượt đo liên quan? Không thể hoàn tác.');">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button class="btn btn-outline-danger btn-sm" title="Xóa tất cả QR và số đo liên quan, kể cả dữ liệu cũ, không phụ thuộc bộ lọc">Xóa tất cả mã QR</button>
     </form>
+    {% endif %}
   </div>
 </div>
 
@@ -77,20 +80,23 @@
             {% if not q.is_playlist and t and t.video and t.video.title != q.title %}<div class="small text-muted">Đang phát: {{ t.video.title }}</div>{% endif %}
           </td>
           <td><span class="badge {{ 'text-bg-info' if q.is_playlist else 'text-bg-light border text-dark' }}">{{ 'Playlist' if q.is_playlist else 'Video' }}</span></td>
-          <td>{{ q.course.name if q.course else 'Chưa gán môn học/mô đun' }}</td>
+          <td>{{ q.course.name if q.course else 'Chưa gán môn học/mô đun' }}{% if q.id not in managed_qr_ids %}<div class="small text-muted">Dùng chung – {{ q.course.owner.name or q.course.owner.email }}</div>{% endif %}</td>
           <td>{% if q.id in qr_needs_review and not q.is_playlist %}<span class="badge text-bg-warning">Cần rà soát</span>
               {% elif not usable %}<span class="badge text-bg-danger">Không khả dụng</span>
               {% else %}<span class="badge text-bg-success">Đang sử dụng</span>{% endif %}</td>
           <td class="text-nowrap">{{ q.created_at.strftime('%d/%m/%Y') if q.created_at else '—' }}</td>
           <td>
             <div class="d-flex gap-1 flex-wrap align-items-center">
-                <a class="btn btn-outline-secondary btn-sm qr-save-picker" href="{{ url_for('qr_png', qr_id=q.id) }}" data-filename="Ma_QR_{{ q.slug }}.png" title="Tải ảnh PNG của mã QR này">Tải mã QR</a>
+                <a class="btn btn-outline-secondary btn-sm qr-save-picker" {% if q.id not in managed_qr_ids %}data-shared-qr="1"{% endif %} href="{{ url_for('qr_png', qr_id=q.id) }}" data-filename="Ma_QR_{{ q.slug }}.png" title="Tải ảnh PNG của mã QR này">Tải mã QR</a>
                 <a class="btn btn-outline-primary btn-sm" target="_blank" rel="noopener" href="{{ url_for('public_qr', slug=q.slug, preview=1) }}">Mở thử</a>
+              {% if q.id in managed_qr_ids %}
               <button class="btn btn-outline-warning btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#qr-edit-{{ q.id }}" aria-expanded="false">{{ 'Đổi playlist đích' if q.is_playlist else 'Đổi video đích' }}</button>
               <form method="post" action="{{ url_for('delete_qr', qr_id=q.id) }}" onsubmit="return confirm('Ngừng sử dụng mã QR này? Mã đã in không còn mở học liệu; lịch sử quét và xem được giữ nguyên.');">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-outline-danger btn-sm">Xóa mã QR</button>
               </form>
+              {% endif %}
             </div>
+            {% if q.id in managed_qr_ids %}
             {% if q.is_playlist %}
               <div class="collapse mt-2" id="qr-edit-{{ q.id }}">
                 {% if not usable %}<div class="small text-danger mb-1">Playlist cũ không khả dụng. Có thể chọn playlist mới để giữ mã QR đã phát hành.</div>{% endif %}
@@ -117,6 +123,7 @@
                   <button class="btn btn-warning btn-sm">Lưu video đích</button>
                 </form>
               </div>
+            {% endif %}
             {% endif %}
           </td>
         </tr>
