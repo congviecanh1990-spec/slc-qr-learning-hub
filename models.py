@@ -184,6 +184,19 @@ class Course(db.Model):
     __table_args__ = (UniqueConstraint("owner_id", "code", name="uq_owner_course_code"),)
 
 
+class CourseQrShare(db.Model):
+    """Explicit read-only QR permission, independent of teaching assignments."""
+    __tablename__ = "course_qr_shares"
+    id = db.Column(db.Integer, primary_key=True)
+    course_id = db.Column(db.Integer, db.ForeignKey("courses.id", ondelete="CASCADE"), nullable=False, index=True)
+    lecturer_id = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    granted_by = db.Column(db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = db.Column(db.DateTime(timezone=True), default=utcnow, nullable=False)
+    lecturer = db.relationship("User", foreign_keys=[lecturer_id])
+    course = db.relationship("Course", backref=db.backref("qr_shares", cascade="all,delete-orphan"))
+    __table_args__ = (UniqueConstraint("course_id", "lecturer_id", name="uq_course_qr_share"),)
+
+
 class CourseTransfer(db.Model):
     """Bàn giao giảng viên phụ trách; khóa môn/QR và tác giả mã QR gốc không đổi."""
     __tablename__ = "course_transfers"
