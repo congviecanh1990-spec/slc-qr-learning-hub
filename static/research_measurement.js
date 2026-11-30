@@ -289,7 +289,7 @@
         target.matches('a[data-research-inventory-zip],a.qr-save-picker,a.video-qr-download,a.playlist-qr-download');
       if(relevant){
         const download=target.matches('a[data-research-inventory-zip],a.qr-save-picker,a.video-qr-download,a.playlist-qr-download,#playlistBulkDownloadQr,button[formaction*="download-selected"]');
-        if(active||!download)track(target.matches('.course-picker-toggle')?'Mở danh sách môn học – '+rowTitle(target):target.textContent.trim().replace(/\s+/g,' ')||'Thao tác QR');
+        if(!target.dataset.sharedQr && (active||!download))track(target.matches('.course-picker-toggle')?'Mở danh sách môn học – '+rowTitle(target):target.textContent.trim().replace(/\s+/g,' ')||'Thao tác QR');
       }
     }
     const inventoryZip=event.target.closest('a[data-research-inventory-zip]');
@@ -301,7 +301,7 @@
     const rowLink=event.target.closest('a.playlist-qr-download,a.video-qr-download,a.qr-save-picker');
     // Tải PNG thành công qua HTTP chưa chứng minh người dùng đã lưu file.
     // Ghi nhận lượt tải rồi đề nghị chính GV xác nhận đã lưu vào máy.
-    if(rowLink && rowLink.href && rowLink.getAttribute('href')!=='#'){
+    if(rowLink && !rowLink.dataset.sharedQr && rowLink.href && rowLink.getAttribute('href')!=='#'){
       const match=new URL(rowLink.href,location.href).pathname.match(/\/qr\/(\d+)\/png$/);
       if(match){
         const ids=[Number(match[1])];
@@ -363,7 +363,7 @@
   }
   document.addEventListener('qr-download-complete',event=>{
     const a=event.target.closest('a.playlist-qr-download,a.video-qr-download,a.qr-save-picker');
-    if(!a)return;
+    if(!a||a.dataset.sharedQr)return;
     const match=new URL(a.href,location.href).pathname.match(/\/qr\/(\d+)\/png$/);
     if(match)recordDownload('row',[Number(match[1])],'directory_picker').then(result=>{if(result?.measured){idleConfirmationMessage='Đã lưu QR vào máy. '+(result.completed?'Đã chốt lượt đo.':'Còn '+result.remaining+' mã chưa lưu.');showPendingConfirmation();}});
   });
@@ -382,7 +382,7 @@
       a.href=url;a.download='Ma_QR_hoc_lieu.zip';
       document.body.appendChild(a);a.click();a.remove();
       setTimeout(()=>URL.revokeObjectURL(url),30000);
-      const ids=manifest.files.map(f=>Number(f.id));
+      const ids=manifest.files.filter(f=>f.measurable!==false).map(f=>Number(f.id));
       // Cùng quy trình tải ZIP và chốt thủ công như Kho video học liệu.
       const style=ids.length>=2?'bulk':'row';
       for(let i=0;i<ids.length;i+=1000)await recordDownload(style,ids.slice(i,i+1000),'not_verified');
