@@ -662,6 +662,45 @@ def class_management_url(user, school_class):
     return url_for("classes_page") if user.role == "admin" else url_for("teaching_classes_page") + anchor
 
 
+def unused_school_class_reason(school_class):
+    """Only empty, unreferenced catalog entries may be permanently deleted."""
+    if school_class.homeroom_teacher_id is not None:
+        return "Lớp còn GVCN."
+    if CourseClass.query.filter_by(school_class_id=school_class.id, active=True).first():
+        return "Lớp còn liên kết môn học/giảng viên."
+    if ClassEnrollment.query.filter_by(school_class_id=school_class.id).first():
+        return "Lớp có danh sách hoặc lịch sử sinh viên."
+    if HomeroomChange.query.filter_by(school_class_id=school_class.id).first():
+        return "Lớp có lịch sử chủ nhiệm."
+    if CourseClassTransfer.query.join(CourseClass).filter(CourseClass.school_class_id == school_class.id).first():
+        return "Lớp có lịch sử bàn giao."
+    for model, field in ((Participant, "class_code"), (ScanLog, "class_code"),
+                         (WatchSession, "class_code"), (ErrorLog, "actor_class_code"),
+                         (FunctionalTestRun, "participant_class_code")):
+        if model.query.filter(getattr(model, field) == school_class.code).first():
+            return "Lớp có dữ liệu lịch sử thực nghiệm."
+    return None
+
+
+def delete_unused_school_class(class_id, user):
+    # PostgreSQL table locks serialize eligibility checks against concurrent writes,
+    # including changes to history tables whose class codes are not foreign keys.
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(text("LOCK TABLE school_classes, course_classes, class_enrollments, "
+                                "homeroom_changes, course_class_transfers, participants, scan_logs, "
+                                "watch_sessions, error_logs, functional_test_runs IN SHARE ROW EXCLUSIVE MODE"))
+    cls = SchoolClass.query.filter_by(id=class_id).with_for_update().first()
+    if cls is None:
+        return False, "Lớp không còn tồn tại."
+    reason = unused_school_class_reason(cls)
+    if reason:
+        return False, reason
+    name = cls.name
+    audit_edit(user, "school_class", cls.id, "deleted", name, "True")
+    db.session.delete(cls)
+    return True, name
+
+
 def can_seed_school_class(user, school_class):
     """GV dạy lớp có thể nhập danh sách BAN ĐẦU, nếu lớp chưa có bất cứ SV nào."""
     if school_class.homeroom_teacher_id == user.id:
@@ -5552,11 +5591,27 @@ def register_routes(app):
                                status_labels=STUDENT_STATUS_LABELS, today=utcnow().date(),
                                own_classes=True, teaching_only=True)
 
+    @app.post("/classes/<int:class_id>/delete-unused")
+    @login_required
+    def delete_unused_class(class_id):
+        user = current_user()
+        if user.role != "admin":
+            abort(403)
+        deleted, detail = delete_unused_school_class(class_id, user)
+        db.session.commit()
+        flash(f"Đã xóa hẳn lớp “{detail}”." if deleted else detail,
+              "success" if deleted else "warning")
+        return redirect(url_for("classes_page"))
+
     @app.post("/teaching-classes/<int:class_id>/remove")
     @login_required
     def remove_my_teaching_class(class_id):
-        """Correct mistaken class selection without deleting the shared class or student data."""
+        """Detach own teaching links; permanently remove only unused empty classes."""
         user = current_user()
+        if db.engine.dialect.name == "postgresql":
+            db.session.execute(text("LOCK TABLE school_classes, course_classes, class_enrollments, "
+                                    "homeroom_changes, course_class_transfers, participants, scan_logs, "
+                                    "watch_sessions, error_logs, functional_test_runs IN SHARE ROW EXCLUSIVE MODE"))
         cls = db.session.get(SchoolClass, class_id) or abort(404)
         links = (CourseClass.query.join(Course, Course.id == CourseClass.course_id)
                  .filter(CourseClass.school_class_id == cls.id,
@@ -5570,10 +5625,14 @@ def register_routes(app):
         for link in links:
             audit_edit(user, "course_class", link.id, "active", "True", "False")
             link.active = False
+        name = cls.name
+        db.session.flush()
+        deleted, detail = delete_unused_school_class(class_id, user)
         db.session.commit()
-        flash(f"Đã bỏ lớp “{cls.name}” khỏi {len(links)} môn học/mô đun do bạn quản lý. "
-              "Danh mục lớp, sinh viên, QR và lịch sử được giữ nguyên. "
-              "Nếu còn môn được GV khác bàn giao, lớp vẫn xuất hiện.", "success")
+        if deleted:
+            flash(f"Đã xóa hẳn lớp “{name}” vì không còn liên kết hoặc dữ liệu lịch sử.", "success")
+        else:
+            flash(f"Đã bỏ lớp “{name}” khỏi {len(links)} môn học/mô đun. Giữ danh mục lớp: {detail}", "success")
         return redirect(url_for("teaching_classes_page"))
 
     @app.get("/my-classes")
@@ -5618,6 +5677,7 @@ def register_routes(app):
                     # Sĩ số hiện tại chỉ tính SV đang có quan hệ lớp còn hiệu lực,
                     # tương ứng trạng thái Đang học tại ngày hiện tại.
                     "current_size": class_size_at(school_class, today),
+                    "can_delete_unused": unused_school_class_reason(school_class) is None,
                 })
             lecturers = User.query.order_by(User.name, User.email).all()
         else:
