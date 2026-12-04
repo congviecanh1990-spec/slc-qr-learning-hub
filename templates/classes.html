@@ -80,6 +80,7 @@
             <th>Môn học/Mô đun đang dạy</th>
             <th class="text-center">Sĩ số đang học</th>
             <th style="min-width:290px">Danh sách sinh viên</th>
+            <th>Thao tác</th>
           </tr>
         </thead>
         <tbody>
@@ -107,9 +108,19 @@
               <span class="text-muted small">GVCN quản lý danh sách SV</span>
               {% endif %}
             </td>
+            <td>
+              {% if item.can_remove %}
+              <form method="post" action="{{ url_for('remove_my_teaching_class', class_id=cls.id) }}" data-confirm-message="Bỏ lớp {{ cls.name }} khỏi tất cả môn học do bạn quản lý? Không xóa lớp chung, sinh viên, mã QR hay lịch sử. Các môn do GV khác bàn giao vẫn được giữ." onsubmit="return confirm(this.dataset.confirmMessage);">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-outline-danger btn-sm text-nowrap">Xóa lớp</button>
+              </form>
+              {% else %}
+              <span class="small text-muted">Lớp được phân công; liên hệ quản trị viên để điều chỉnh.</span>
+              {% endif %}
+            </td>
           </tr>
         {% else %}
-          <tr><td colspan="5" class="text-center text-muted py-4">Chưa có lớp đang dạy. Bạn có thể liên kết lớp trong mục Môn học/Mô đun.</td></tr>
+          <tr><td colspan="6" class="text-center text-muted py-4">Chưa có lớp đang dạy. Bạn có thể liên kết lớp trong mục Môn học/Mô đun.</td></tr>
         {% endfor %}
         </tbody>
       </table>
