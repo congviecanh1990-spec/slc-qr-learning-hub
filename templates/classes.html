@@ -122,6 +122,20 @@
                 {% else %}<div class="text-muted small">Chưa có sinh viên đang học.</div>{% endfor %}
                 </div>
               </details>
+              <a class="btn btn-outline-secondary btn-sm mt-2" href="{{ url_for('export_class_roster', class_id=cls.id) }}">Tải danh sách hiện tại (.xlsx)</a>
+              {% if item.can_correct %}
+              <details class="mt-2">
+                <summary class="text-danger fw-semibold">Thay thế toàn bộ danh sách bằng Excel</summary>
+                <form method="post" enctype="multipart/form-data" action="{{ url_for('replace_class_roster', class_id=cls.id) }}" class="mt-2 d-grid gap-2 roster-replace-form">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="file" class="form-control form-control-sm" name="student_file" accept=".xlsx" required>
+                  <small class="text-muted">Sửa file tải xuống rồi tải lại. SV có lịch sử không được loại bỏ tự động.</small>
+                  <button type="submit" class="btn btn-outline-primary btn-sm">Xem trước thay đổi</button>
+                  <button type="button" class="btn btn-danger btn-sm roster-confirm" disabled>Xác nhận thay thế</button>
+                  <div class="small roster-result" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+                </form>
+              </details>
+              {% endif %}
               {% if item.can_seed %}
               <details class="mt-2">
                 <summary class="text-primary fw-semibold">{{ 'Tải Excel bổ sung' if item.student_rows else 'Tải danh sách SV ban đầu từ Excel' }}</summary>
@@ -260,4 +274,52 @@
   {% endfor %}
   {% endif %}
 {% endif %}
+<script>
+document.querySelectorAll('.roster-replace-form').forEach(form => {
+  const file = form.querySelector('[name="student_file"]');
+  const result = form.querySelector('.roster-result');
+  const confirmButton = form.querySelector('.roster-confirm');
+  const previewButton = form.querySelector('[type="submit"]');
+  let token = '', busy = false;
+  file.addEventListener('change', () => { token = ''; confirmButton.disabled = true; result.textContent = ''; });
+  async function send(commit) {
+    if (busy || !form.reportValidity() || (commit && !token)) return;
+    busy = true; previewButton.disabled = true; confirmButton.disabled = true; file.disabled = true;
+    try {
+      file.disabled = false;
+      const data = new FormData(form);
+      file.disabled = true;
+      if (commit) data.append('confirmation', token);
+      const response = await fetch(form.action, {method:'POST', body:data, credentials:'same-origin'});
+      const body = await response.json();
+      token = '';
+      if (commit && body.ok) {
+        result.textContent = body.message;
+        alert(body.message);
+        window.location.reload();
+        return;
+      }
+      if (!response.ok || body.message) {
+        result.textContent = body.message || 'Không thể xử lý.';
+        return;
+      }
+      const lines = ['Sĩ số hiện tại: '+body.current+' | Danh sách mới: '+body.total,
+        'Giữ nguyên: '+body.kept, 'Thêm: '+body.added.length+' — '+body.added.join(', '),
+        'Loại: '+body.removed.length+' — '+body.removed.join(', '),
+        'Sửa tên: '+body.renamed.length+' — '+body.renamed.join(', ')];
+      if (body.blockers.length) lines.push('Không thể thay thế:', ...body.blockers);
+      result.textContent = lines.join('\n');
+      token = body.confirmation || '';
+    } catch (err) {
+      token = ''; result.textContent = 'Không nhận được kết quả. Hãy tải lại trang và kiểm tra danh sách trước khi thử lại.';
+    } finally {
+      busy = false; previewButton.disabled = false; file.disabled = false; confirmButton.disabled = !token;
+    }
+  }
+  form.addEventListener('submit', event => { event.preventDefault(); send(false); });
+  confirmButton.addEventListener('click', () => {
+    if (window.confirm('Xác nhận cập nhật toàn bộ danh sách theo kết quả xem trước?')) send(true);
+  });
+});
+</script>
 {% endblock %}
