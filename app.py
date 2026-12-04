@@ -701,9 +701,22 @@ def delete_unused_school_class(class_id, user):
     return True, name
 
 
+def can_correct_teaching_roster(user, school_class):
+    """Unassigned roster may be corrected by its sole current lecturer."""
+    if not school_class.active:
+        return False
+    if school_class.homeroom_teacher_id is not None:
+        return school_class.homeroom_teacher_id == user.id
+    links = CourseClass.query.join(Course).filter(
+        CourseClass.school_class_id == school_class.id,
+        CourseClass.active.is_(True), Course.active.is_(True)).all()
+    teachers = {link.assigned_lecturer_id or link.course.owner_id for link in links}
+    return teachers == {user.id}
+
+
 def can_seed_school_class(user, school_class):
     """GV dạy lớp có thể nhập danh sách BAN ĐẦU, nếu lớp chưa có bất cứ SV nào."""
-    if school_class.homeroom_teacher_id == user.id:
+    if can_correct_teaching_roster(user, school_class):
         return True
     # GV bộ môn (kể cả tài khoản quản trị đang giảng dạy) chỉ được nhập danh sách ban đầu.
     return (ClassEnrollment.query.filter_by(school_class_id=school_class.id).first() is None and
@@ -5584,9 +5597,12 @@ def register_routes(app):
                                "course_names": [c.name for c in taught_courses],
                                "can_remove": any(c.owner_id == user.id for c in taught_courses),
                                "has_assigned_courses": any(c.owner_id != user.id for c in taught_courses),
-                               "student_rows": [],
-                               "can_seed": (ClassEnrollment.query.filter_by(school_class_id=cls.id).first() is None
-                                            and can_seed_school_class(user, cls))})
+                               "student_rows": sorted(
+                                   {e.student.id: e.student for e in cls.enrollments
+                                    if enrollment_active_on(e, utcnow().date())}.values(),
+                                   key=lambda st: (st.full_name.casefold(), st.student_code)),
+                               "can_correct": can_correct_teaching_roster(user, cls),
+                               "can_seed": can_seed_school_class(user, cls)})
         return render_template("classes.html", class_rows=class_rows, lecturers=[],
                                status_labels=STUDENT_STATUS_LABELS, today=utcnow().date(),
                                own_classes=True, teaching_only=True)
@@ -5908,6 +5924,57 @@ def register_routes(app):
             db.session.rollback()
             flash(f"Không thêm được sinh viên: {exc}", "danger")
         return redirect(class_management_url(user, school_class))
+
+    @app.post("/teaching-classes/<int:class_id>/students/<int:student_id>/correct")
+    @login_required
+    def correct_teaching_student(class_id, student_id):
+        user = current_user()
+        if db.engine.dialect.name == "postgresql":
+            db.session.execute(text("LOCK TABLE school_classes, course_classes, class_enrollments, "
+                                    "students, participants, scan_logs, watch_sessions, functional_test_runs, "
+                                    "error_logs IN SHARE ROW EXCLUSIVE MODE"))
+        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        if not can_correct_teaching_roster(user, cls):
+            abort(403)
+        student = db.session.get(Student, student_id) or abort(404)
+        enrollments = ClassEnrollment.query.filter_by(student_id=student_id).all()
+        here = [e for e in enrollments if e.school_class_id == class_id]
+        if not any(enrollment_active_on(e, utcnow().date()) for e in here):
+            abort(404)
+        action = request.form.get("action")
+        old_code = student.student_code
+        has_history = any(model.query.filter(getattr(model, field) == old_code).first()
+                          for model, field in ((Participant, "participant_code"),
+                          (ScanLog, "participant_code"), (WatchSession, "participant_code"),
+                          (FunctionalTestRun, "participant_code"), (ErrorLog, "actor_student_code")))
+        shared = len(enrollments) != 1 or any(e.ended_on is not None for e in here)
+        if action == "remove":
+            if has_history or shared:
+                flash("Không xóa SV có lịch sử hoặc liên kết khác. Liên hệ GVCN/quản trị viên để xử lý.", "warning")
+            else:
+                audit_edit(user, "student", student.id, "roster_removed", cls.code, old_code)
+                db.session.delete(student)
+                db.session.commit()
+                flash("Đã xóa sinh viên nhập nhầm khỏi danh sách.", "success")
+        elif action == "edit":
+            code = normalize_student_code(request.form.get("student_code", ""))
+            name = re.sub(r"\s+", " ", (request.form.get("full_name") or "").strip())
+            if not code or len(code) > 64 or not 2 <= len(name) <= 255:
+                flash("Mã hoặc họ tên sinh viên không hợp lệ.", "warning")
+            elif shared:
+                flash("Sinh viên có lịch sử lớp khác; liên hệ GVCN để chỉnh sửa.", "warning")
+            elif code != old_code and (has_history or Student.query.filter_by(student_code=code).first()):
+                flash("Không đổi mã đã có lịch sử hoặc trùng mã sinh viên khác.", "warning")
+            else:
+                audit_edit(user, "student", student.id, "student_code", old_code, code)
+                audit_edit(user, "student", student.id, "full_name", student.full_name, name)
+                student.student_code = code
+                student.full_name = name
+                db.session.commit()
+                flash("Đã cập nhật thông tin sinh viên.", "success")
+        else:
+            abort(400)
+        return redirect(url_for("teaching_classes_page") + f"#lop-{class_id}")
 
     @app.post("/classes/<int:class_id>/students/<int:student_id>/edit")
     @login_required
