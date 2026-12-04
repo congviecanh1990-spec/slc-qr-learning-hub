@@ -5543,12 +5543,38 @@ def register_routes(app):
                 .order_by(Course.name).all())
             class_rows.append({"class": cls, "current_size": class_size_at(cls),
                                "course_names": [c.name for c in taught_courses],
+                               "can_remove": any(c.owner_id == user.id for c in taught_courses),
+                               "has_assigned_courses": any(c.owner_id != user.id for c in taught_courses),
                                "student_rows": [],
                                "can_seed": (ClassEnrollment.query.filter_by(school_class_id=cls.id).first() is None
                                             and can_seed_school_class(user, cls))})
         return render_template("classes.html", class_rows=class_rows, lecturers=[],
                                status_labels=STUDENT_STATUS_LABELS, today=utcnow().date(),
                                own_classes=True, teaching_only=True)
+
+    @app.post("/teaching-classes/<int:class_id>/remove")
+    @login_required
+    def remove_my_teaching_class(class_id):
+        """Correct mistaken class selection without deleting the shared class or student data."""
+        user = current_user()
+        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        links = (CourseClass.query.join(Course, Course.id == CourseClass.course_id)
+                 .filter(CourseClass.school_class_id == cls.id,
+                         CourseClass.active.is_(True), Course.active.is_(True),
+                         Course.owner_id == user.id,
+                         or_(CourseClass.assigned_lecturer_id.is_(None),
+                             CourseClass.assigned_lecturer_id == user.id))
+                 .with_for_update(of=CourseClass).all())
+        if not links:
+            abort(403)
+        for link in links:
+            audit_edit(user, "course_class", link.id, "active", "True", "False")
+            link.active = False
+        db.session.commit()
+        flash(f"Đã bỏ lớp “{cls.name}” khỏi {len(links)} môn học/mô đun do bạn quản lý. "
+              "Danh mục lớp, sinh viên, QR và lịch sử được giữ nguyên. "
+              "Nếu còn môn được GV khác bàn giao, lớp vẫn xuất hiện.", "success")
+        return redirect(url_for("teaching_classes_page"))
 
     @app.get("/my-classes")
     @login_required
