@@ -1356,8 +1356,9 @@ def save_research_setting(key, value):
 def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not session.get("user_id"):
-            return redirect(url_for("login", next=request.path))
+        if not session.get("user_id") or current_user() is None:
+            session.pop("user_id", None)
+            return redirect(url_for("login", next=request.path if request.method == "GET" else None))
         return fn(*args, **kwargs)
     return wrapper
 
@@ -5746,22 +5747,30 @@ def register_routes(app):
     def read_students_from_excel(upload):
         from openpyxl import load_workbook
         wb = load_workbook(upload, read_only=True, data_only=True)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
+        try:
+            rows = list(wb.active.iter_rows(values_only=True))
+        finally:
+            wb.close()
         if not rows:
             raise ValueError("Tệp Excel không có dữ liệu.")
         def clean_header(v):
             s = unicodedata.normalize("NFD", str(v or "").strip().lower())
             s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
             return re.sub(r"[^a-z0-9]+", " ", s).strip()
-        headers = [clean_header(v) for v in rows[0]]
-        code_idx = next((i for i,h in enumerate(headers) if h in {"ma sinh vien","ma sv","mssv","student code"}), None)
-        name_idx = next((i for i,h in enumerate(headers) if h in {"ho va ten","ho ten","ten sinh vien","full name"}), None)
-        if code_idx is None or name_idx is None:
-            raise ValueError("Tệp Excel cần có hai cột: “Mã sinh viên” và “Họ và tên”.")
+        code_idx = name_idx = None
+        header_row = None
+        for row_index, row in enumerate(rows[:50]):
+            headers = [clean_header(v) for v in row]
+            ci = next((i for i,h in enumerate(headers) if h in {"ma sinh vien","ma sv","mssv","student code","ma so sinh vien","ma so sv"}), None)
+            ni = next((i for i,h in enumerate(headers) if h in {"ho va ten","ho ten","ten sinh vien","full name","ho va ten sinh vien","ho ten sinh vien"}), None)
+            if ci is not None and ni is not None:
+                code_idx, name_idx, header_row = ci, ni, row_index
+                break
+        if header_row is None:
+            raise ValueError("Không tìm thấy hai cột “Mã sinh viên” và “Họ và tên” trong 50 dòng đầu của sheet đang mở. Vui lòng dùng tệp Excel mẫu.")
         result = []
         seen = set()
-        for row in rows[1:]:
+        for row in rows[header_row + 1:]:
             code = normalize_student_code(row[code_idx] if code_idx < len(row) else "")
             name = str(row[name_idx] or "").strip() if name_idx < len(row) else ""
             if not code or not name or code in seen:
@@ -5820,6 +5829,7 @@ def register_routes(app):
                 flash("Cần kiểm tra: " + "; ".join(conflicts[:8]), "warning")
         except Exception as exc:
             db.session.rollback()
+            current_app.logger.warning("Student list upload failed: %s", type(exc).__name__)
             flash(f"Không đọc được danh sách sinh viên: {exc}", "danger")
         return redirect(class_management_url(user, school_class))
 
