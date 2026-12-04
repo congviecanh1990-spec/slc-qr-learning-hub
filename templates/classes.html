@@ -56,6 +56,12 @@
                 <input type="date" class="form-control form-control-sm" name="effective_date" value="{{ today.isoformat() }}" title="Ngày chuyển giao">
                 <button class="btn btn-outline-primary btn-sm text-nowrap">Lưu</button>
               </form>
+              {% if item.can_delete_unused %}
+              <form method="post" action="{{ url_for('delete_unused_class', class_id=cls.id) }}" class="mt-2" onsubmit="return confirm(this.dataset.confirmMessage);" data-confirm-message="Xóa vĩnh viễn lớp {{ cls.name }} khỏi hệ thống?">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button type="submit" class="btn btn-outline-danger btn-sm">Xóa hẳn lớp</button>
+              </form>
+              {% endif %}
             </td>
           </tr>
           {% else %}
@@ -110,7 +116,7 @@
             </td>
             <td>
               {% if item.can_remove %}
-              <form method="post" action="{{ url_for('remove_my_teaching_class', class_id=cls.id) }}" data-confirm-message="Bỏ lớp {{ cls.name }} khỏi tất cả môn học do bạn quản lý? Không xóa lớp chung, sinh viên, mã QR hay lịch sử. Các môn do GV khác bàn giao vẫn được giữ." onsubmit="return confirm(this.dataset.confirmMessage);">
+              <form method="post" action="{{ url_for('remove_my_teaching_class', class_id=cls.id) }}" data-confirm-message="Bỏ lớp {{ cls.name }} khỏi tất cả môn học do bạn quản lý? Lớp trống không còn giảng viên hoặc dữ liệu lịch sử sẽ bị xóa hẳn. Lớp dùng chung, sinh viên, mã QR và lịch sử được bảo toàn." onsubmit="return confirm(this.dataset.confirmMessage);">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button type="submit" class="btn btn-outline-danger btn-sm text-nowrap">Xóa lớp</button>
               </form>
