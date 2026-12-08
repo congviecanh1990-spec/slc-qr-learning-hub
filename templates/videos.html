@@ -103,8 +103,8 @@
               formnovalidate {{ 'disabled' if not courses else '' }}>
         Tạo QR cho playlist đã gán MH/MĐ
       </button>
-      <button type="button" id="playlistBulkDownloadQr" class="btn btn-outline-success"
-         data-files-url="{{ url_for('download_selected_playlist_qrs') }}"
+      <button type="submit" id="playlistBulkDownloadQr" class="btn btn-outline-success" formnovalidate
+         formaction="{{ url_for('download_selected_playlist_qrs') }}"
          title="Tải toàn bộ QR playlist đã tạo trong các môn được gán">Tải tất cả QR đã tạo</button>
       </div><div class="d-flex flex-wrap gap-2 bulk-unassign-actions">
       <button type="submit" class="btn btn-outline-danger" formaction="{{ url_for('bulk_unassign_library_playlists', scope='selected') }}" formnovalidate data-unassign-scope="selected" data-unassign-kind="playlist" {{ 'disabled' if not courses else '' }}>Bỏ gán môn học cho playlist đã chọn</button>
