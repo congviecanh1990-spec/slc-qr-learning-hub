@@ -79,7 +79,7 @@
             </form>
             {% else %}<span class="small text-muted">GV chủ môn quản lý</span>{% endif %}</td>
           <td>
-            {% if me.role == 'admin' or c.owner_id == me.id %}
+            {% if c.id in shareable_course_ids %}
             {% set granted_ids = c.qr_shares|map(attribute='lecturer_id')|list %}
             <form method="post" action="{{ url_for('set_course_qr_shares', course_id=c.id) }}" class="d-grid gap-1">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

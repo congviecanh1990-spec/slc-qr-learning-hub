@@ -3608,10 +3608,18 @@ def register_routes(app):
                             .limit(15).all() if user.role == "admin" else [])
         share_lecturers = User.query.filter(User.role.in_(["admin", "lecturer"]),
             User.profile_completed.is_(True)).order_by(User.name, User.id).all()
+        # Sharing controls are available only for the signed-in creator's own
+        # courses with at least one active QR created by that account.
+        shareable_course_ids = {cid for (cid,) in db.session.query(QrCode.course_id)
+            .join(Course, Course.id == QrCode.course_id)
+            .filter(Course.active.is_(True), Course.owner_id == user.id,
+                    QrCode.owner_id == user.id, QrCode.active.is_(True))
+            .distinct().all()}
         received_qr_courses = Course.query.filter(Course.id.in_(shared_qr_course_ids(user.id))).order_by(Course.name, Course.id).all()
         return render_template(
             "courses.html",
             share_lecturers=share_lecturers, received_qr_courses=received_qr_courses,
+            shareable_course_ids=shareable_course_ids,
             courses=courses,
             transfer_courses=transfer_courses, transfer_lecturers=transfer_lecturers,
             transfer_history=transfer_history, assigned_links=assigned_links,
@@ -3626,8 +3634,11 @@ def register_routes(app):
     def set_course_qr_shares(course_id):
         user = current_user()
         course = Course.query.filter_by(id=course_id, active=True).with_for_update().first_or_404()
-        if user.role != "admin" and course.owner_id != user.id:
+        if course.owner_id != user.id:
             abort(403)
+        if not QrCode.query.filter_by(course_id=course.id, owner_id=user.id, active=True).first():
+            flash("Môn học/mô đun chưa có mã QR đang hoạt động do bạn tạo. Chưa thể chia sẻ.", "warning")
+            return redirect(url_for("courses_page") + f"#course-{course_id}")
         raw = request.form.getlist("lecturer_ids")
         if any(not x.isdecimal() or len(x) > 10 for x in raw):
             abort(400)
