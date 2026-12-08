@@ -1254,6 +1254,11 @@ def record_research_qr_creation(course_id, lecturer_id, kind, qr_id=None):
     minh chứng QR nhưng KHÔNG đủ mốc thời gian thao tác để đưa vào tỷ lệ
     tiết kiệm tự động.
     """
+    # Manual observation mode: QR creation is independent of experimental timing.
+    return
+
+
+def _legacy_record_research_qr_creation(course_id, lecturer_id, kind, qr_id=None):
     if not has_request_context() or not qr_id or session.get("user_id") != lecturer_id:
         return
     pair = active_research_measurement(lecturer_id)
@@ -1403,6 +1408,79 @@ def save_research_setting(key, value):
         row = ResearchSetting(key=key)
         db.session.add(row)
     row.value = (value or "").strip()
+
+
+MANUAL_RESEARCH_FIELDS = ("qr_count", "manual_operations", "webapp_operations",
+                          "manual_seconds", "webapp_seconds")
+
+
+def manual_research_key(lecturer_id, course_id, kind):
+    return f"manual_pair:{lecturer_id}:{course_id}:{kind}"
+
+
+def manual_research_rows(user=None):
+    # One row per current course owner or assigned teacher, per task.
+    courses = Course.query.filter_by(active=True).all()
+    teachers = {c.id: {c.owner_id} for c in courses}
+    for link in CourseClass.query.filter_by(active=True).all():
+        if link.school_class_id and link.school_class and link.school_class.active and link.course_id in teachers and link.assigned_lecturer_id:
+            teachers[link.course_id].add(link.assigned_lecturer_id)
+    users = {u.id: u for u in User.query.all()}
+    settings = {r.key: r.value for r in ResearchSetting.query.filter(
+        ResearchSetting.key.like("manual_pair:%")).all()}
+    rows = []
+    for c in courses:
+        for lecturer_id in teachers[c.id]:
+            lecturer = users.get(lecturer_id)
+            if not lecturer or (user is not None and user.role != "admin" and lecturer_id != user.id):
+                continue
+            for kind, label in RESEARCH_PAIR_KINDS:
+                key = manual_research_key(lecturer_id, c.id, kind)
+                try:
+                    values = json.loads(settings.get(key) or "{}")
+                except (ValueError, TypeError):
+                    values = {}
+                rows.append(dict(key=key, lecturer_id=lecturer_id, course_id=c.id,
+                                 lecturer_name=lecturer.name or lecturer.email, course_name=c.name,
+                                 kind=kind, label=label, values=values))
+    return sorted(rows, key=lambda r: (r["lecturer_name"].casefold(), r["lecturer_id"],
+                                       r["course_name"].casefold(), r["course_id"],
+                                       r["kind"] != RESEARCH_PAIR_KINDS[0][0]))
+
+
+def manual_research_values(form, kind):
+    values = {}
+    for field in MANUAL_RESEARCH_FIELDS:
+        raw = (form.get(field) or "").strip()
+        if not raw:
+            values[field] = None
+            continue
+        if field.endswith("_seconds"):
+            value = float(raw)
+            if not math.isfinite(value) or not 0 < value <= 864000:
+                raise ValueError("Thời gian phải lớn hơn 0 và không quá 864000 giây.")
+        else:
+            if not raw.isascii() or not raw.isdigit():
+                raise ValueError("Số mã QR và số thao tác phải là số nguyên dương.")
+            value = int(raw)
+            if not 1 <= value <= 100000:
+                raise ValueError("Số mã QR và số thao tác phải từ 1 đến 100000.")
+        values[field] = value
+    if kind == RESEARCH_PAIR_KINDS[1][0] and values["qr_count"] is not None and values["qr_count"] < 2:
+        raise ValueError("Nhiệm vụ hàng loạt cần ít nhất 2 mã QR.")
+    return values
+
+
+def manual_research_summary(rows):
+    complete = [r["values"] for r in rows if all(
+        isinstance(r["values"].get(f), (int, float)) and r["values"][f] > 0
+        for f in MANUAL_RESEARCH_FIELDS)]
+    totals = {f: sum(v[f] for v in complete) if complete else None for f in MANUAL_RESEARCH_FIELDS}
+    totals["paired_count"] = len(complete)
+    for key, manual, web in (("ops_reduction", "manual_operations", "webapp_operations"),
+                             ("time_reduction", "manual_seconds", "webapp_seconds")):
+        totals[key] = round(100 * (totals[manual] - totals[web]) / totals[manual], 1) if complete else None
+    return totals
 
 
 def login_required(fn):
@@ -2260,6 +2338,16 @@ def register_routes(app):
             "support_email": sorted(current_app.config["ADMIN_EMAILS"])[0] if current_app.config["ADMIN_EMAILS"] else "",
             "has_homeroom_classes": bool(current_user() and SchoolClass.query.filter_by(homeroom_teacher_id=current_user().id, active=True).first()),
         }
+
+    @app.before_request
+    def disable_automatic_research_measurement():
+        if session.get("research_measurement_id") or session.get("research_measurement_nonce"):
+            session.pop("research_measurement_id", None)
+            session.pop("research_measurement_nonce", None)
+        if request.path.startswith("/research/auto/") or request.endpoint in {
+                "research_measurement_progress", "research_measurement_admin_reset", "research_pair_void"}:
+            return jsonify(ok=False, active=False, pending=[],
+                           message="Đã chuyển sang nhập số liệu đối chứng thủ công."), 410
 
     @app.before_request
     def require_complete_profile():
@@ -6325,81 +6413,16 @@ def register_routes(app):
         if request.method == "POST":
             form_type = request.form.get("form_type")
             try:
-                if form_type == "pair_create":
-                    values = validate_pair_form(request.form)
-                    lecturer = db.session.get(User, values["lecturer_id"])
-                    course = db.session.get(Course, values["course_id"])
-                    if not lecturer or not course or not course.active:
-                        raise ValueError("Giảng viên hoặc môn học/mô đun không tồn tại hay đã ngừng sử dụng.")
-                    assigned = CourseClass.query.filter_by(
-                        course_id=course.id, assigned_lecturer_id=lecturer.id, active=True).first()
-                    if course.owner_id != lecturer.id and not assigned:
-                        raise ValueError("Giảng viên không được phân công giảng dạy môn học/mô đun đã chọn.")
-                    if course.owner_id != lecturer.id:
-                        raise ValueError("Chỉ đo tạo QR cho học phần mà giảng viên đang sở hữu và có quyền tạo QR.")
-                    # Quản trị viên có thể nhập phần thủ công SAU khi Web App
-                    # đã hoàn tất. Ghép đúng GV, học phần, loại và khối lượng,
-                    # không tạo thêm hàng mới/không ghi đè số đo Web App.
-                    explicit_id = request.form.get("existing_pair_id", type=int)
-                    criteria = (
-                        ResearchComparisonPair.lecturer_id == lecturer.id,
-                        ResearchComparisonPair.course_id == course.id,
-                        ResearchComparisonPair.active.is_(True),
-                        ResearchComparisonPair.task_kind == values["task_kind"],
-                        ResearchComparisonPair.video_count == values["video_count"],
-                        ResearchComparisonPair.playlist_count == values["playlist_count"],
-                        ResearchComparisonPair.playlist_video_count == values["playlist_video_count"],
-                        ResearchComparisonPair.qr_count == values["qr_count"],
-                        ResearchComparisonPair.manual_operations == 0,
-                        ResearchComparisonPair.manual_seconds == 0,
-                        ResearchComparisonPair.measurement_finished_at.isnot(None),
-                    )
-                    candidates = ResearchComparisonPair.query.filter(*criteria).order_by(
-                        ResearchComparisonPair.measurement_finished_at.desc(),
-                        ResearchComparisonPair.id.desc()).all()
-                    candidates = [p for p in candidates if len(research_course_breakdown(p)) <= 1]
-                    existing = None
-                    if explicit_id:
-                        existing = db.session.get(ResearchComparisonPair, explicit_id)
-                        if existing not in candidates:
-                            raise ValueError("Lượt Web App được chọn không phù hợp học phần, loại QR, số lượng hoặc đã nhập thủ công.")
-                    elif len(candidates) == 1:
-                        existing = candidates[0]
-                    elif len(candidates) > 1:
-                        raise ValueError("Có nhiều lượt đo Web App trùng khối lượng. Hãy chọn chính xác lượt cần ghép.")
-                    if existing:
-                        existing.manual_operations = values["manual_operations"]
-                        existing.manual_seconds = values["manual_seconds"]
-                        existing.note = values["note"]
-                        existing.observer_id = user.id
-                        existing.updated_at = utcnow()
-                        flash(f"Đã bổ sung số đo thủ công vào lượt {existing.pair_code}; giữ nguyên số đo Web App đã ghi.", "success")
-                    else:
-                        generated_code = "TN" + secrets.token_hex(8).upper()
-                        db.session.add(ResearchComparisonPair(
-                            **values, pair_code=generated_code, observer_id=user.id,
-                            lecturer_name_snapshot=(lecturer.name or lecturer.email or "")[:255],
-                            course_name_snapshot=(course.name or "")[:255]))
-                        flash(f"Đã lưu kết quả thủ công ({generated_code}); Web App có thể bổ sung phần tự động sau.", "success")
-                elif form_type == "manual_experiment":
-                    task_key = (request.form.get("task_key") or "").strip()
-                    operations_count = int(request.form.get("operations_count") or 0)
-                    elapsed_seconds = float(request.form.get("elapsed_seconds") or 0)
-                    if task_key not in RESEARCH_COMPARISON_TASK_MAP:
-                        raise ValueError("Vui lòng chọn một nhiệm vụ đối chứng trong danh mục chuẩn của hệ thống.")
-                    if operations_count < 0 or elapsed_seconds < 0:
-                        raise ValueError("Vui lòng nhập đầy đủ dữ liệu đối chứng thủ công.")
-                    db.session.add(ExperimentRun(
-                        owner_id=user.id,
-                        task_key=task_key,
-                        mode="manual",
-                        operations_count=operations_count,
-                        elapsed_seconds=elapsed_seconds,
-                        system_processing_seconds=None,
-                        success=request.form.get("success", "1") == "1",
-                        note=(request.form.get("note") or "").strip(),
-                    ))
-                    flash("Đã lưu phép đo thủ công để làm dữ liệu đối chứng.", "success")
+                if form_type == "manual_pair_row":
+                    key = request.form.get("row_key", "")
+                    row = next((r for r in manual_research_rows(user) if r["key"] == key), None)
+                    if row is None:
+                        raise ValueError("Giảng viên/học phần/nhiệm vụ không còn hợp lệ.")
+                    values = manual_research_values(request.form, row["kind"])
+                    values["observer_id"] = user.id
+                    values["updated_at"] = utcnow().isoformat()
+                    save_research_setting(key, json.dumps(values, ensure_ascii=False))
+                    flash("Đã lưu số liệu đối chứng.", "success")
                 elif form_type == "survey_links":
                     save_research_setting("lecturer_form_url", request.form.get("lecturer_form_url"))
                     save_research_setting("student_form_url", request.form.get("student_form_url"))
@@ -6413,151 +6436,14 @@ def register_routes(app):
                 flash(f"Không lưu được dữ liệu: {exc}", "danger")
             return redirect(url_for("research_page"))
 
-        metrics = acceptance_metrics(user)
-        experiments = ExperimentRun.query.order_by(ExperimentRun.created_at.desc()).limit(200).all()
-        manual_runs = [x for x in experiments if x.mode == "manual"]
-        webapp_runs = [x for x in experiments if x.mode == "webapp"]
-
-        # Chỉ so sánh theo danh mục nhiệm vụ chuẩn. Nhờ vậy mã đối chứng thủ công
-        # luôn trùng chính xác với mã Web App tự ghi và không phát sinh mã nhập sai.
-        # Chỉ lấy số liệu so sánh từ cặp đo thủ công/Web App cùng khối lượng.
-        # Không dùng thời gian backend của các ExperimentRun cũ để kết luận nghiệm thu.
-        all_research_pairs = ResearchComparisonPair.query.order_by(
-            ResearchComparisonPair.created_at.desc(), ResearchComparisonPair.id.desc()).all()
-        all_research_pairs = research_rows_with_live_qrs(all_research_pairs)
-        paired_groups, paired_totals = pair_metrics(all_research_pairs)
-        research_pairs = all_research_pairs
-        # Trong khi chưa tải/lưu đủ QR, bảng vẫn phải hiện rõ lượt vừa
-        # tạo; thời gian tạm tính KHÔNG được dùng trong KPI nghiệm thu.
-        observation_now = utcnow()
-        pending_measurements = {}
-        for item in research_pairs:
-            if item.active and item.measurement_started_at and not item.measurement_finished_at:
-                started = item.measurement_started_at
-                if started.tzinfo is None:
-                    started = started.replace(tzinfo=timezone.utc)
-                created_qrs = set(research_created_qr_ids(item))
-                confirmed_qrs = created_qrs.intersection(research_saved_qr_ids(item))
-                pending_measurements[item.id] = {
-                    "seconds": round(max(0, (observation_now-started).total_seconds()), 1),
-                    "operations": item.measurement_operations or 0,
-                    "confirmed": len(confirmed_qrs),
-                    "expected": item.qr_count,
-                    "remaining": max(0, item.qr_count - len(confirmed_qrs)),
-                }
-        # B and C use the same snapshot and scope, excluding voided rows.
-        # Keep provisional / self-confirmed observations separate from verified KPI.
-        summary_groups = []
-        for kind, label in RESEARCH_PAIR_KINDS:
-            rows = [p for p in research_pairs if p.active and normalize_kind(p.task_kind) == kind]
-            pending = [p for p in rows if p.id in pending_measurements]
-            finished = [p for p in rows if p.measurement_finished_at is not None
-                        and p.webapp_operations is not None and p.webapp_seconds is not None]
-            observed = [p for p in rows if p.id in pending_measurements or p in finished]
-            manual = [p for p in rows if (p.manual_operations or 0) > 0 and (p.manual_seconds or 0) > 0]
-            valid_groups, _ = pair_metrics(rows)
-            valid = next((g for g in valid_groups if g["key"] == kind), {})
-            matched = [p for p in finished if accepted_webapp_measurement(p) and p in manual]
-            summary_groups.append(dict(
-                label=label, web_count=len(observed), qr_count=sum(p.qr_count or 0 for p in observed),
-                pending_count=len(pending), finished_count=len(finished),
-                self_confirmed_count=sum(p.measurement_save_method == "manual_confirmed" for p in finished),
-                verified_count=valid.get("web_count", 0), paired_count=len(matched),
-                manual_ops=sum(p.manual_operations for p in manual) if manual else None,
-                manual_time=sum(p.manual_seconds for p in manual) if manual else None,
-                app_ops=(sum(p.webapp_operations for p in finished) +
-                         sum(pending_measurements[p.id]["operations"] for p in pending)) if observed else None,
-                app_time=(sum(p.webapp_seconds for p in finished) +
-                          sum(pending_measurements[p.id]["seconds"] for p in pending)) if observed else None,
-                matched_qrs=sum(p.qr_count for p in matched),
-                matched_manual_ops=sum(p.manual_operations for p in matched) if matched else None,
-                matched_app_ops=sum(p.webapp_operations for p in matched) if matched else None,
-                matched_manual_time=sum(p.manual_seconds for p in matched) if matched else None,
-                matched_app_time=sum(p.webapp_seconds for p in matched) if matched else None,
-                time_reduction=valid.get("time_reduction"), ops_reduction=valid.get("ops_reduction"),
-            ))
-        web_only_pairs = [
-            p for p in all_research_pairs if p.active
-            and p.measurement_finished_at is not None
-            and (p.manual_operations or 0) == 0 and (p.manual_seconds or 0) == 0
-        ]
-        # Lượt chốt theo xác nhận của giảng viên: hiển thị riêng, KHÔNG
-        # coi là đã xác minh độc lập; vẫn được chấp nhận đối chứng theo xác nhận.
-        user_confirmed_pairs = [
-            p for p in all_research_pairs if p.active
-            and p.measurement_finished_at is not None
-            and p.measurement_save_method == "manual_confirmed"
-            and not p.measurement_verified
-        ]
-        lecturers_for_research = User.query.order_by(User.name, User.email).all()
-        courses_for_research = Course.query.filter_by(active=True).order_by(Course.name).all()
-
-        comparison_rows = []
-        task_catalog = []
-        for task in RESEARCH_COMPARISON_TASKS:
-            key = task["key"]
-            m = [x for x in manual_runs if x.task_key == key and x.success]
-            w = [x for x in webapp_runs if x.task_key == key and x.success]
-            m_ops = (sum(x.operations_count for x in m) / len(m)) if m else None
-            w_ops = (sum(x.operations_count for x in w) / len(w)) if w else None
-            m_time = (sum(x.elapsed_seconds for x in m) / len(m)) if m else None
-            w_time = (sum(x.elapsed_seconds for x in w) / len(w)) if w else None
-            reduction_ops = round(100 * (m_ops - w_ops) / m_ops, 1) if m_ops and w_ops is not None else None
-            reduction_time = round(100 * (m_time - w_time) / m_time, 1) if m_time and w_time is not None else None
-            comparison_rows.append({
-                "task_key": key,
-                "task_name": task["name"],
-                "manual_task": task["manual_task"],
-                "manual_ops": m_ops,
-                "webapp_ops": w_ops,
-                "manual_time": m_time,
-                "webapp_time": w_time,
-                "reduction_ops": reduction_ops,
-                "reduction_time": reduction_time,
-                "manual_count": len(m),
-                "webapp_count": len(w),
-            })
-            if m and w:
-                status = "Đủ dữ liệu để so sánh"
-                status_class = "success"
-            elif w and not m:
-                status = "Cần đo quy trình thủ công"
-                status_class = "warning"
-            elif m and not w:
-                status = "Cần thực hiện trên Web App"
-                status_class = "warning"
-            else:
-                status = "Chưa có dữ liệu"
-                status_class = "secondary"
-            task_catalog.append({
-                **task,
-                "manual_count": len(m),
-                "webapp_count": len(w),
-                "status": status,
-                "status_class": status_class,
-            })
-
-        survey_links = {
-            "lecturer_form_url": research_setting("lecturer_form_url"),
-            "student_form_url": research_setting("student_form_url"),
-            "survey_results_url": research_setting("survey_results_url"),
-        }
-        return render_template(
-            "research.html", metrics=metrics, experiments=experiments,
-            webapp_runs=webapp_runs, manual_runs=manual_runs,
-            comparison_rows=comparison_rows, task_catalog=task_catalog,
-            survey_links=survey_links,
-            research_pairs=research_pairs, web_only_pairs=web_only_pairs,
-            user_confirmed_count=len(user_confirmed_pairs),
-            pending_measurements=pending_measurements,
-            shared_course_breakdowns={p.id: research_course_breakdown(p) for p in research_pairs},
-            action_logs={p.id: research_action_log(p) for p in research_pairs},
-            paired_groups=paired_groups, paired_totals=paired_totals,
-            summary_groups=summary_groups,
-            pair_kinds=RESEARCH_PAIR_KINDS, normalize_pair_kind=normalize_kind,
-            lecturers_for_research=lecturers_for_research,
-            courses_for_research=courses_for_research,
-        )
+        rows = manual_research_rows(user)
+        summary_groups = [manual_research_summary([r for r in rows if r["kind"] == kind])
+                          for kind, label in RESEARCH_PAIR_KINDS]
+        survey_links = {key: research_setting(key) for key in
+                        ("lecturer_form_url", "student_form_url", "survey_results_url")}
+        return render_template("research.html", metrics=acceptance_metrics(user),
+                               manual_rows=rows, summary_groups=summary_groups,
+                               survey_links=survey_links)
 
     @app.get("/research/measurement")
     @login_required
@@ -7800,7 +7686,7 @@ def acceptance_metrics(user):
     paired_query = ResearchComparisonPair.query.filter_by(active=True)
     if user.role != "admin":
         paired_query = paired_query.filter_by(lecturer_id=user.id)
-    _, paired_totals = pair_metrics(paired_query.all())
+    paired_totals = manual_research_summary(manual_research_rows(user))
 
     qr_perf_q = QrCode.query.filter(QrCode.processing_seconds.isnot(None))
     if user.role != "admin":

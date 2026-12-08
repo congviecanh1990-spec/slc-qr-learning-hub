@@ -49,185 +49,71 @@
   <a href="{{ url_for('analytics') }}#hoat-dong-he-thong">Thống kê khai thác – Hoạt động hệ thống</a>.</p>
 
 <div class="card shadow-sm mb-4">
-  <div class="card-header fw-bold">1. Hiệu quả quy trình – đo đối chứng theo từng cặp</div>
+  <div class="card-header fw-bold">1. Hiệu quả quy trình – đối chứng theo giảng viên và học phần</div>
   <div class="card-body">
-    <h5 class="mb-3">A. Nhập kết quả đối chứng thủ công</h5>
-    <form method="post" id="researchPairCreateForm" class="border rounded p-3 mb-4" action="{{ url_for('research_page') }}#cap-do-chi-tiet">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-      <input type="hidden" name="form_type" value="pair_create">
-      <div class="row g-3">
-        <div class="col-lg-3 col-md-6">
-          <label class="form-label fw-semibold">Giảng viên thực nghiệm *</label>
-          <select class="form-select" name="lecturer_id" required>
-            <option value="">— Chọn giảng viên —</option>
-            {% for lecturer in lecturers_for_research %}
-            <option value="{{ lecturer.id }}">{{ lecturer.name or lecturer.email }} ({{ lecturer.email }})</option>
-            {% endfor %}
-          </select>
-        </div>
-        <div class="col-lg-5 col-md-6">
-          <label class="form-label fw-semibold">Học phần / mô đun *</label>
-          <select class="form-select" name="course_id" required>
-            <option value="">— Chọn học phần/mô đun —</option>
-            {% for c in courses_for_research %}<option value="{{ c.id }}">{{ c.name }} ({{ c.code }})</option>{% endfor %}
-          </select>
-        </div>
-        <div class="col-lg-4 col-md-12">
-          <label class="form-label fw-semibold">Loại nhiệm vụ *</label>
-          <select class="form-select" name="task_kind" required>
-            <option value="">— Chọn loại mã QR —</option>
-            {% for key, name in pair_kinds %}<option value="{{ key }}">{{ name }}</option>{% endfor %}
-          </select>
-        </div>
-        <div class="col-lg-2 col-md-4">
-          <label class="form-label">Số video lẻ *</label>
-          <input class="form-control" name="video_count" type="number" min="0" value="0" required>
-        </div>
-        <div class="col-lg-2 col-md-4">
-          <label class="form-label">Số playlist *</label>
-          <input class="form-control" name="playlist_count" type="number" min="0" value="0" required>
-        </div>
-        <div class="col-lg-2 col-md-4">
-          <label class="form-label">Tổng video trong playlist *</label>
-          <input class="form-control" name="playlist_video_count" type="number" min="0" value="0" required>
-        </div>
-        <div class="col-lg-3 col-md-6">
-          <label class="form-label">Tổng số thao tác thủ công *</label>
-          <input class="form-control" name="manual_operations" type="number" min="1" required>
-        </div>
-        <div class="col-lg-3 col-md-6">
-          <label class="form-label">Tổng thời gian thủ công (giây) *</label>
-          <input class="form-control" name="manual_seconds" type="number" min="0.01" step="0.01" required>
-        </div>
-      </div>
-      <div class="mt-3">
-        <label class="form-label">Ghi chú minh chứng: danh sách video/playlist, thiết bị, mạng, thời điểm đo</label>
-        <textarea class="form-control" name="note" rows="2" maxlength="2000"
-          placeholder="Ví dụ: 15 video thuộc học phần A; cùng máy Windows, Wi-Fi phòng học; đối chiếu theo danh sách QR ..."></textarea>
-      </div>
-      <div class="d-flex flex-wrap gap-2 mt-3">
-        <button class="btn btn-primary" type="submit">Lưu</button>
-        <button class="btn btn-outline-secondary" type="button" id="clearResearchPairForm">Xóa thông tin</button>
-      </div>
-    </form>
-
     <h5 class="mb-2">B. Tổng hợp kết quả đối chứng theo loại nhiệm vụ tạo mã QR</h5>
-    <div class="table-responsive mb-3">
+    <div class="table-responsive mb-4">
       <table class="table table-bordered table-sm align-middle">
-        <thead class="table-light"><tr>
-          <th scope="col">Chỉ tiêu đánh giá</th>
-          {% for g in summary_groups %}
-            <th scope="col" class="text-center">{{ 'Tạo QR riêng lẻ' if loop.first else 'Tạo QR hàng loạt' }}</th>
-          {% endfor %}
-        </tr></thead>
+        <thead class="table-light"><tr><th>Chỉ tiêu đánh giá</th><th class="text-center">Tạo QR từng video/playlist</th><th class="text-center">Tạo QR hàng loạt</th></tr></thead>
         <tbody>
-        {% for key, label, is_time in [
-          ('web_count', 'Số lượt đo Web App', false),
-          ('qr_count', 'Số lượng mã QR', false),
-          ('pending_count', 'Số lượt đang đo', false),
-          ('finished_count', 'Số lượt đã hoàn thành', false),
-          ('self_confirmed_count', 'Số lượt chốt theo xác nhận giảng viên', false),
-          ('verified_count', 'Số lượt Web App đã xác nhận hợp lệ', false),
-          ('manual_ops', 'Tổng số thao tác thủ công', false),
-          ('app_ops', 'Tổng số thao tác Web App', false),
-          ('manual_time', 'Tổng thời gian thủ công (giây)', true),
-          ('app_time', 'Tổng thời gian Web App (giây)', true)
-        ] %}
-          <tr><th scope="row" class="fw-normal">{{ label }}</th>
-          {% for g in summary_groups %}
-            <td class="text-center">
-              {% if g[key] is none %}—
-              {% elif is_time %}{{ '%.2f'|format(g[key]) }}
-              {% else %}{{ g[key] }}{% endif %}
-              {% if key in ('app_ops', 'app_time') and g.pending_count %}<span class="small text-muted">(tạm tính)</span>{% endif %}
-            </td>
-          {% endfor %}</tr>
-        {% endfor %}
-          <tr class="table-light"><th colspan="3">So sánh trên cùng tập cặp đối chứng hợp lệ</th></tr>
-        {% for key, label, fmt in [
-          ('paired_count', 'Số cặp đủ đối chứng', 'int'),
-          ('matched_qrs', 'Số lượng mã QR được đối chứng', 'int'),
-          ('matched_manual_ops', 'Số thao tác thủ công (cặp hợp lệ)', 'int'),
-          ('matched_app_ops', 'Số thao tác Web App (cặp hợp lệ)', 'int'),
-          ('matched_manual_time', 'Thời gian thủ công (giây, cặp hợp lệ)', 'time'),
-          ('matched_app_time', 'Thời gian Web App (giây, cặp hợp lệ)', 'time'),
-          ('ops_reduction', 'Tỷ lệ giảm thao tác (%)', 'percent'),
-          ('time_reduction', 'Tỷ lệ giảm thời gian (%)', 'percent')
-        ] %}
-          <tr><th scope="row" class="{{ 'fw-bold' if fmt == 'percent' else 'fw-normal' }}">{{ label }}</th>
-          {% for g in summary_groups %}
-            <td class="text-center {{ 'fw-bold' if fmt == 'percent' else '' }}">
-              {% if g[key] is none %}—
-              {% elif fmt == 'time' %}{{ '%.2f'|format(g[key]) }}
-              {% elif fmt == 'percent' %}{{ '%.1f'|format(g[key]) }}%
-              {% else %}{{ g[key] }}{% endif %}
-            </td>
-          {% endfor %}</tr>
+        {% for key,label,fmt in [
+          ('paired_count','Số dòng đủ số liệu đối chứng','int'),
+          ('qr_count','Số lượng mã QR đối chứng','int'),
+          ('manual_operations','Tổng số thao tác thủ công','int'),
+          ('webapp_operations','Tổng số thao tác Web App','int'),
+          ('manual_seconds','Tổng thời gian thủ công (giây)','time'),
+          ('webapp_seconds','Tổng thời gian Web App (giây)','time'),
+          ('ops_reduction','Tỷ lệ giảm thao tác (%)','percent'),
+          ('time_reduction','Tỷ lệ giảm thời gian (%)','percent')] %}
+          <tr><th class="fw-normal">{{ label }}</th>
+          {% for g in summary_groups %}<td class="text-center">
+            {% if g[key] is none %}—{% elif fmt == 'time' %}{{ '%.2f'|format(g[key]) }}{% elif fmt == 'percent' %}{{ '%.1f'|format(g[key]) }}%{% else %}{{ g[key] }}{% endif %}
+          </td>{% endfor %}</tr>
         {% endfor %}
         </tbody>
       </table>
     </div>
     <h5 class="mb-2" id="cap-do-chi-tiet">C. Nhật ký đối chứng theo giảng viên và học phần</h5>
+    <p class="small text-muted">Mỗi giảng viên/học phần có hai loại nhiệm vụ. Quản trị viên nhập số liệu quan sát thực tế, cùng khối lượng mã QR ở hai phương pháp; ô chưa đo để trống. Chỉ dòng đủ năm số liệu được dùng để tính tỷ lệ giảm. Lưu từng dòng để chỉnh sửa sau.</p>
     <div class="table-responsive">
       <table class="table table-bordered table-sm align-middle">
         <thead class="table-light text-center">
           <tr>
-            <th rowspan="2" scope="col" class="align-middle text-start">Giảng viên</th>
-            <th rowspan="2" scope="col" class="align-middle text-start">Học phần/mô đun</th>
-            <th rowspan="2" scope="col" class="align-middle text-start">Loại QR</th>
-            <th rowspan="2" scope="col" class="align-middle text-center">Số lượng mã QR</th>
-            <th colspan="2" scope="colgroup">Số thao tác</th>
-            <th colspan="2" scope="colgroup">Tổng thời gian (giây)</th>
+            <th rowspan="2" class="align-middle text-start">Giảng viên</th>
+            <th rowspan="2" class="align-middle text-start">Học phần/mô đun</th>
+            <th rowspan="2" class="align-middle text-start">Loại nhiệm vụ</th>
+            <th rowspan="2" class="align-middle">Số lượng mã QR</th>
+            <th colspan="2">Số thao tác</th>
+            <th colspan="2">Tổng thời gian (giây)</th>
+            <th rowspan="2" class="align-middle">Lưu</th>
           </tr>
-          <tr>
-            <th scope="col">Thủ công</th>
-            <th scope="col">Web App</th>
-            <th scope="col">Thủ công</th>
-            <th scope="col">Web App</th>
-          </tr>
+          <tr><th>Thủ công</th><th>Web App</th><th>Thủ công</th><th>Web App</th></tr>
         </thead>
         <tbody>
-        {% for p in research_pairs %}
-          <tr class="{{ 'table-secondary' if not p.active else '' }}">
-            <td>{{ (p.lecturer.name or p.lecturer.email) if p.lecturer else p.lecturer_name_snapshot }}</td>
-            <td>{% set breakdown = shared_course_breakdowns.get(p.id, {}) %}{% if breakdown %}{% for item in breakdown.values() %}<div>{{ item.name }} – {{ item.qr }} QR</div>{% endfor %}{% else %}{{ p.course.name if p.course else p.course_name_snapshot }}{% endif %}{% if not p.active and p.void_reason %}<div class="small text-muted">{{ p.void_reason }}</div>{% endif %}</td>
-            <td>
-              {{ dict(pair_kinds).get(normalize_pair_kind(p.task_kind), p.task_kind) }}
-              {% if p.measurement_started_at and not p.measurement_finished_at %}
-                <div class="small text-primary">Đang đo – loại nhiệm vụ chỉ chốt khi tải QR</div>
-              {% endif %}
-            </td>
-            <td class="text-center">{{ p.qr_count }}</td>
-            <td class="text-center text-nowrap">{{ p.manual_operations if (p.manual_operations or 0) > 0 else '—' }}</td>
-            <td class="text-center text-nowrap">
-              {% if p.webapp_operations is not none %}{{ p.webapp_operations }}
-              {% elif p.id in pending_measurements %}{{ pending_measurements[p.id].operations }}
-              {% else %}—{% endif %}
-              {% if action_logs.get(p.id) %}
-              <details class="small text-start text-wrap mt-1">
-                <summary>Chi tiết thao tác</summary>
-                <ol class="ps-3 mb-0">
-                {% for item in action_logs[p.id] %}<li>{{ item.label }} <span class="text-muted">(+{{ '%.2f'|format((item.at-action_logs[p.id][0].at)/1000) }} giây)</span></li>{% endfor %}
-                </ol>
-              </details>
-              {% endif %}
-            </td>
-            <td class="text-center text-nowrap">{{ '%.2f'|format(p.manual_seconds) if (p.manual_seconds or 0) > 0 else '—' }}</td>
-            <td class="text-center text-nowrap">
-              {% if p.webapp_seconds is not none %}{{ '%.2f'|format(p.webapp_seconds) }}
-              {% elif p.id in pending_measurements %}
-                ~{{ '%.1f'|format(pending_measurements[p.id].seconds) }}
-                <div class="small text-muted">Đang chạy – chưa chốt</div>
-              {% else %}—{% endif %}
-            </td>
+        {% for r in manual_rows %}
+          {% set fid = 'manual-pair-' ~ loop.index %}
+          <tr>
+            <td>{{ r.lecturer_name }}</td><td>{{ r.course_name }}</td>
+            <td>{{ 'Tạo mã QR cho từng video/playlist' if r.kind == 'QR_TUNG_VIDEO_PLAYLIST' else 'Tạo mã QR hàng loạt' }}</td>
+            {% for field in ['qr_count','manual_operations','webapp_operations','manual_seconds','webapp_seconds'] %}
+            <td><input class="form-control form-control-sm text-center" style="min-width:76px" type="number"
+                name="{{ field }}" form="{{ fid }}" aria-label="{{ field }}"
+                min="{{ '0.01' if field.endswith('_seconds') else (2 if field == 'qr_count' and r.kind == 'QR_VIDEO_HANG_LOAT' else 1) }}"
+                max="{{ 864000 if field.endswith('_seconds') else 100000 }}"
+                step="{{ '0.01' if field.endswith('_seconds') else '1' }}"
+                value="{{ r.values[field] if r.values.get(field) is not none else '' }}"></td>
+            {% endfor %}
+            <td><form id="{{ fid }}" method="post" action="{{ url_for('research_page') }}#cap-do-chi-tiet">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <input type="hidden" name="form_type" value="manual_pair_row">
+              <input type="hidden" name="row_key" value="{{ r.key }}">
+              <button class="btn btn-outline-primary btn-sm" type="submit">Lưu</button>
+            </form></td>
           </tr>
-        {% else %}
-          <tr><td colspan="8" class="text-center text-muted">Chưa có dữ liệu đối chứng.</td></tr>
-        {% endfor %}
+        {% else %}<tr><td colspan="9" class="text-center text-muted">Chưa có giảng viên/học phần đang hoạt động.</td></tr>{% endfor %}
         </tbody>
       </table>
     </div>
-
   </div>
 </div>
 
@@ -254,19 +140,4 @@
   </div>
 </div>
 
-<script>
-(() => {
-  const button = document.getElementById('clearResearchPairForm');
-  const form = document.getElementById('researchPairCreateForm');
-  button?.addEventListener('click', () => {
-    if (!form) return;
-    for (const field of form.querySelectorAll('input:not([type="hidden"]), select, textarea')) {
-      if (field.tagName === 'SELECT') field.selectedIndex = 0;
-      else if (field.type === 'checkbox' || field.type === 'radio') field.checked = false;
-      else field.value = '';
-    }
-    form.querySelector('[name="lecturer_id"]')?.focus();
-  });
-})();
-</script>
 {% endblock %}
