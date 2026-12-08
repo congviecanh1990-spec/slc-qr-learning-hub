@@ -101,7 +101,7 @@
                 min="{{ '0.01' if field.endswith('_seconds') else (2 if field == 'qr_count' and r.kind == 'QR_VIDEO_HANG_LOAT' else 1) }}"
                 max="{{ 864000 if field.endswith('_seconds') else 100000 }}"
                 step="{{ '0.01' if field.endswith('_seconds') else '1' }}"
-                value="{{ r.values[field] if r.values.get(field) is not none else '' }}"></td>
+                value="{{ r['values'][field] if r['values'].get(field) is not none else '' }}"></td>
             {% endfor %}
             <td><form id="{{ fid }}" method="post" action="{{ url_for('research_page') }}#cap-do-chi-tiet">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
