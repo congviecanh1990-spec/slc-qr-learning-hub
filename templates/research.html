@@ -10,7 +10,7 @@
     </thead>
     <tbody>
       {% for m in metrics %}
-      <tr>
+      <tr data-metric-name="{{ m.name }}">
         <td>{{ m.name }}</td>
         <td>
           {% if m.target_display is defined %}
@@ -66,7 +66,7 @@
           ('ops_reduction','Tỷ lệ giảm thao tác (%)','percent'),
           ('time_reduction','Tỷ lệ giảm thời gian (%)','percent')] %}
           <tr><th class="fw-normal">{{ label }}</th>
-          {% for g in summary_groups %}<td class="text-center">
+          {% for g in summary_groups %}<td class="text-center" data-summary-group="{{ loop.index0 }}" data-summary-key="{{ key }}" data-summary-format="{{ fmt }}">
             {% if g[key] is none %}—{% elif fmt == 'time' %}{{ '%.2f'|format(g[key]) }}{% elif fmt == 'percent' %}{{ '%.1f'|format(g[key]) }}%{% else %}{{ g[key] }}{% endif %}
           </td>{% endfor %}</tr>
         {% endfor %}
@@ -74,7 +74,7 @@
       </table>
     </div>
     <h5 class="mb-2" id="cap-do-chi-tiet">C. Nhật ký đối chứng theo giảng viên và học phần</h5>
-    <p class="small text-muted">Mỗi giảng viên/học phần có hai loại nhiệm vụ. Quản trị viên nhập số liệu quan sát thực tế, cùng khối lượng mã QR ở hai phương pháp; ô chưa đo để trống. Chỉ dòng đủ năm số liệu được dùng để tính tỷ lệ giảm. Lưu từng dòng để chỉnh sửa sau.</p>
+    <div id="manual-save-status" class="small text-muted" role="status" aria-live="polite"></div>
     <div class="table-responsive">
       <table class="table table-bordered table-sm align-middle">
         <thead class="table-light text-center">
@@ -85,32 +85,24 @@
             <th rowspan="2" class="align-middle">Số lượng mã QR</th>
             <th colspan="2">Số thao tác</th>
             <th colspan="2">Tổng thời gian (giây)</th>
-            <th rowspan="2" class="align-middle">Lưu</th>
           </tr>
           <tr><th>Thủ công</th><th>Web App</th><th>Thủ công</th><th>Web App</th></tr>
         </thead>
         <tbody>
         {% for r in manual_rows %}
-          {% set fid = 'manual-pair-' ~ loop.index %}
           <tr>
             <td>{{ r.lecturer_name }}</td><td>{{ r.course_name }}</td>
             <td>{{ 'Tạo mã QR cho từng video/playlist' if r.kind == 'QR_TUNG_VIDEO_PLAYLIST' else 'Tạo mã QR hàng loạt' }}</td>
             {% for field in ['qr_count','manual_operations','webapp_operations','manual_seconds','webapp_seconds'] %}
-            <td><input class="form-control form-control-sm text-center" style="min-width:76px" type="number"
-                name="{{ field }}" form="{{ fid }}" aria-label="{{ field }}"
+            <td><input class="form-control form-control-sm text-center manual-pair-cell" style="min-width:76px" type="number"
+                name="{{ field }}" data-row-key="{{ r.key }}" aria-label="{{ field }}"
                 min="{{ '0.01' if field.endswith('_seconds') else (2 if field == 'qr_count' and r.kind == 'QR_VIDEO_HANG_LOAT' else 1) }}"
                 max="{{ 864000 if field.endswith('_seconds') else 100000 }}"
                 step="{{ '0.01' if field.endswith('_seconds') else '1' }}"
                 value="{{ r['values'][field] if r['values'].get(field) is not none else '' }}"></td>
             {% endfor %}
-            <td><form id="{{ fid }}" method="post" action="{{ url_for('research_page') }}#cap-do-chi-tiet">
-              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-              <input type="hidden" name="form_type" value="manual_pair_row">
-              <input type="hidden" name="row_key" value="{{ r.key }}">
-              <button class="btn btn-outline-primary btn-sm" type="submit">Lưu</button>
-            </form></td>
           </tr>
-        {% else %}<tr><td colspan="9" class="text-center text-muted">Chưa có giảng viên/học phần đang hoạt động.</td></tr>{% endfor %}
+        {% else %}<tr><td colspan="8" class="text-center text-muted">Chưa có giảng viên/học phần đang hoạt động.</td></tr>{% endfor %}
         </tbody>
       </table>
     </div>
@@ -140,4 +132,92 @@
   </div>
 </div>
 
+<script>
+(() => {
+  const cells = [...document.querySelectorAll('.manual-pair-cell')];
+  const status = document.getElementById('manual-save-status');
+  const csrf = {{ csrf_token()|tojson }};
+  let queue = Promise.resolve(), pending = 0;
+  const dirty = new Set();
+  const saved = new WeakMap();
+  const inflight = new WeakMap();
+  cells.forEach(cell => saved.set(cell, cell.value));
+  function refreshSummary(body) {
+    document.querySelectorAll('[data-summary-group]').forEach(el => {
+      const value = body.groups[Number(el.dataset.summaryGroup)][el.dataset.summaryKey];
+      el.textContent = value == null ? '—' : el.dataset.summaryFormat === 'time' ? Number(value).toFixed(2)
+        : el.dataset.summaryFormat === 'percent' ? Number(value).toFixed(1)+'%' : String(value);
+    });
+    const keys = {'Giảm số thao tác so với thủ công':'ops_reduction',
+                  'Giảm tổng thời gian so với thủ công':'time_reduction'};
+    document.querySelectorAll('[data-metric-name]').forEach(row => {
+      const key = keys[row.dataset.metricName];
+      if (!key) return;
+      const v = body.totals[key];
+      const target = Number(row.cells[1].textContent.replace(/[^0-9.]/g,''));
+      row.cells[2].textContent = v == null ? 'Chưa đủ dữ liệu' : v+'%';
+      const badge = document.createElement('span');
+      badge.className = 'badge '+(v == null ? 'text-bg-secondary' : v >= target ? 'text-bg-success' : 'text-bg-danger');
+      badge.textContent = v == null ? 'Chưa đánh giá' : v >= target ? 'Đạt' : 'Chưa đạt';
+      row.cells[3].replaceChildren(badge);
+    });
+  }
+  function save(cell) {
+    const value = cell.value;
+    if (inflight.has(cell) && inflight.get(cell) === value) return;
+    if (!inflight.has(cell) && saved.get(cell) === value && cell.validity.valid) {
+      dirty.delete(cell); cell.classList.remove('is-invalid'); cell.removeAttribute('title'); return;
+    }
+    if (!cell.checkValidity()) {
+      dirty.add(cell); cell.classList.add('is-invalid');
+      status.textContent = 'Giá trị không hợp lệ. Vui lòng kiểm tra ô được đánh dấu.';
+      return;
+    }
+    dirty.add(cell); inflight.set(cell, value); pending++;
+    status.textContent = 'Đang lưu…';
+    queue = queue.then(async () => {
+      try {
+        const data = new FormData();
+        data.append('csrf_token', csrf);
+        data.append('form_type','manual_pair_cell');
+        data.append('row_key',cell.dataset.rowKey);
+        data.append('field',cell.name);
+        data.append('value',value);
+        const res = await fetch({{ url_for('research_page')|tojson }}, {method:'POST',body:data,credentials:'same-origin'});
+        const body = await res.json();
+        if (!res.ok || !body.ok) throw new Error(body.message || 'Không lưu được số liệu.');
+        saved.set(cell,value);
+        if (cell.value === value) {
+          dirty.delete(cell); cell.classList.remove('is-invalid'); cell.removeAttribute('title');
+        }
+        refreshSummary(body);
+      } catch(err) {
+        dirty.add(cell); cell.classList.add('is-invalid'); cell.title = 'Chưa lưu: '+err.message;
+        status.textContent = 'Có ô chưa lưu. Chọn lại ô và chuyển sang ô khác để thử lại.';
+      } finally {
+        if (inflight.get(cell) === value) inflight.delete(cell);
+        pending--;
+        if (!pending && !dirty.size) status.textContent = 'Đã lưu';
+        else if (!pending && dirty.size) status.textContent = 'Có ô chưa lưu. Vui lòng kiểm tra hoặc thử lại.';
+      }
+    });
+  }
+  cells.forEach(cell => {
+    cell.addEventListener('input', () => {
+      dirty.add(cell); status.textContent = 'Chưa lưu';
+    });
+    cell.addEventListener('blur', () => save(cell));
+    cell.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        const next = cells[cells.indexOf(cell)+1];
+        if (next) next.focus(); else cell.blur();
+      }
+    });
+  });
+  window.addEventListener('beforeunload', event => {
+    if (pending || dirty.size) { event.preventDefault(); event.returnValue = ''; }
+  });
+})();
+</script>
 {% endblock %}

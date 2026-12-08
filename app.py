@@ -6413,7 +6413,30 @@ def register_routes(app):
         if request.method == "POST":
             form_type = request.form.get("form_type")
             try:
-                if form_type == "manual_pair_row":
+                if form_type == "manual_pair_cell":
+                    key = request.form.get("row_key", "")
+                    field = request.form.get("field", "")
+                    if field not in MANUAL_RESEARCH_FIELDS:
+                        raise ValueError("Ô số liệu không hợp lệ.")
+                    # Serialize concurrent cell updates, including creation of a new row.
+                    if db.engine.dialect.name == "postgresql":
+                        db.session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": key})
+                    row = next((r for r in manual_research_rows(user) if r["key"] == key), None)
+                    if row is None:
+                        raise ValueError("Giảng viên/học phần/nhiệm vụ không còn hợp lệ.")
+                    parsed = manual_research_values({field: request.form.get("value", "")}, row["kind"])
+                    values = dict(row["values"])
+                    values[field] = parsed[field]
+                    values["observer_id"] = user.id
+                    values["updated_at"] = utcnow().isoformat()
+                    save_research_setting(key, json.dumps(values, ensure_ascii=False))
+                    db.session.commit()
+                    rows = manual_research_rows(user)
+                    groups = [manual_research_summary([r for r in rows if r["kind"] == kind])
+                              for kind, label in RESEARCH_PAIR_KINDS]
+                    totals = manual_research_summary(rows)
+                    return jsonify(ok=True, value=values[field], groups=groups, totals=totals)
+                elif form_type == "manual_pair_row":
                     key = request.form.get("row_key", "")
                     row = next((r for r in manual_research_rows(user) if r["key"] == key), None)
                     if row is None:
@@ -6433,6 +6456,9 @@ def register_routes(app):
                 db.session.commit()
             except Exception as exc:
                 db.session.rollback()
+                if form_type == "manual_pair_cell":
+                    return jsonify(ok=False, message=str(exc) if isinstance(exc, ValueError) else
+                                   "Không lưu được số liệu. Vui lòng thử lại."), 400
                 flash(f"Không lưu được dữ liệu: {exc}", "danger")
             return redirect(url_for("research_page"))
 

@@ -46,7 +46,18 @@ def test_manual_rows(tmp_path, monkeypatch):
             ss["user_id"] = aid
         page = client.get("/research")
         assert page.status_code == 200
-        assert page.data.count(b'name="row_key"') == 4
+        assert page.data.count(b'data-row-key=') == 20
+        assert b'name="row_key"' not in page.data
+        cell = dict(form_type="manual_pair_cell", row_key=key, field="qr_count", value="10")
+        response = client.post("/research", data=cell)
+        assert response.status_code == 200 and response.json["ok"]
+        assert response.json["totals"]["paired_count"] == 0
+        response = client.post("/research", data=dict(cell, field="manual_operations", value="100"))
+        assert response.status_code == 200
+        with app.app_context():
+            values = next(r["values"] for r in web.manual_research_rows() if r["key"] == key)
+            assert values["qr_count"] == 10 and values["manual_operations"] == 100
+        assert client.post("/research", data=dict(cell, value="-1")).status_code == 400
         assert client.post("/research", data=form).status_code == 302
         with app.app_context():
             rows = web.manual_research_rows()
