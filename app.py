@@ -701,9 +701,22 @@ def delete_unused_school_class(class_id, user):
     return True, name
 
 
+def can_correct_teaching_roster(user, school_class):
+    """Unassigned roster may be corrected by its sole current lecturer."""
+    if not school_class.active:
+        return False
+    if school_class.homeroom_teacher_id is not None:
+        return school_class.homeroom_teacher_id == user.id
+    links = CourseClass.query.join(Course).filter(
+        CourseClass.school_class_id == school_class.id,
+        CourseClass.active.is_(True), Course.active.is_(True)).all()
+    teachers = {link.assigned_lecturer_id or link.course.owner_id for link in links}
+    return teachers == {user.id}
+
+
 def can_seed_school_class(user, school_class):
     """GV dạy lớp có thể nhập danh sách BAN ĐẦU, nếu lớp chưa có bất cứ SV nào."""
-    if school_class.homeroom_teacher_id == user.id:
+    if can_correct_teaching_roster(user, school_class):
         return True
     # GV bộ môn (kể cả tài khoản quản trị đang giảng dạy) chỉ được nhập danh sách ban đầu.
     return (ClassEnrollment.query.filter_by(school_class_id=school_class.id).first() is None and
@@ -1395,9 +1408,8 @@ def save_research_setting(key, value):
 def login_required(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        if not session.get("user_id") or current_user() is None:
-            session.pop("user_id", None)
-            return redirect(url_for("login", next=request.path if request.method == "GET" else None))
+        if not session.get("user_id"):
+            return redirect(url_for("login", next=request.path))
         return fn(*args, **kwargs)
     return wrapper
 
@@ -5585,9 +5597,12 @@ def register_routes(app):
                                "course_names": [c.name for c in taught_courses],
                                "can_remove": any(c.owner_id == user.id for c in taught_courses),
                                "has_assigned_courses": any(c.owner_id != user.id for c in taught_courses),
-                               "student_rows": [],
-                               "can_seed": (ClassEnrollment.query.filter_by(school_class_id=cls.id).first() is None
-                                            and can_seed_school_class(user, cls))})
+                               "student_rows": sorted(
+                                   {e.student.id: e.student for e in cls.enrollments
+                                    if enrollment_active_on(e, utcnow().date())}.values(),
+                                   key=lambda st: (st.full_name.casefold(), st.student_code)),
+                               "can_correct": can_correct_teaching_roster(user, cls),
+                               "can_seed": can_seed_school_class(user, cls)})
         return render_template("classes.html", class_rows=class_rows, lecturers=[],
                                status_labels=STUDENT_STATUS_LABELS, today=utcnow().date(),
                                own_classes=True, teaching_only=True)
@@ -5807,30 +5822,22 @@ def register_routes(app):
     def read_students_from_excel(upload):
         from openpyxl import load_workbook
         wb = load_workbook(upload, read_only=True, data_only=True)
-        try:
-            rows = list(wb.active.iter_rows(values_only=True))
-        finally:
-            wb.close()
+        ws = wb.active
+        rows = list(ws.iter_rows(values_only=True))
         if not rows:
             raise ValueError("Tệp Excel không có dữ liệu.")
         def clean_header(v):
             s = unicodedata.normalize("NFD", str(v or "").strip().lower())
             s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
             return re.sub(r"[^a-z0-9]+", " ", s).strip()
-        code_idx = name_idx = None
-        header_row = None
-        for row_index, row in enumerate(rows[:50]):
-            headers = [clean_header(v) for v in row]
-            ci = next((i for i,h in enumerate(headers) if h in {"ma sinh vien","ma sv","mssv","student code","ma so sinh vien","ma so sv"}), None)
-            ni = next((i for i,h in enumerate(headers) if h in {"ho va ten","ho ten","ten sinh vien","full name","ho va ten sinh vien","ho ten sinh vien"}), None)
-            if ci is not None and ni is not None:
-                code_idx, name_idx, header_row = ci, ni, row_index
-                break
-        if header_row is None:
-            raise ValueError("Không tìm thấy hai cột “Mã sinh viên” và “Họ và tên” trong 50 dòng đầu của sheet đang mở. Vui lòng dùng tệp Excel mẫu.")
+        headers = [clean_header(v) for v in rows[0]]
+        code_idx = next((i for i,h in enumerate(headers) if h in {"ma sinh vien","ma sv","mssv","student code"}), None)
+        name_idx = next((i for i,h in enumerate(headers) if h in {"ho va ten","ho ten","ten sinh vien","full name"}), None)
+        if code_idx is None or name_idx is None:
+            raise ValueError("Tệp Excel cần có hai cột: “Mã sinh viên” và “Họ và tên”.")
         result = []
         seen = set()
-        for row in rows[header_row + 1:]:
+        for row in rows[1:]:
             code = normalize_student_code(row[code_idx] if code_idx < len(row) else "")
             name = str(row[name_idx] or "").strip() if name_idx < len(row) else ""
             if not code or not name or code in seen:
@@ -5852,6 +5859,186 @@ def register_routes(app):
             return f"other:{e.school_class.name}"
         db.session.add(ClassEnrollment(school_class_id=school_class.id, student_id=student.id, started_on=effective_date))
         return "added"
+
+    def roster_access(cls, user):
+        return can_correct_teaching_roster(user, cls) or (
+            cls.active and CourseClass.query.join(Course).filter(
+                CourseClass.school_class_id == cls.id, CourseClass.active.is_(True),
+                Course.active.is_(True), or_(CourseClass.assigned_lecturer_id == user.id,
+                and_(CourseClass.assigned_lecturer_id.is_(None), Course.owner_id == user.id))).first() is not None)
+
+    def roster_current(cls):
+        return {e.student.student_code: e.student for e in cls.enrollments
+                if enrollment_active_on(e, utcnow().date())}
+
+    def roster_strict_excel(upload):
+        from openpyxl import load_workbook
+        wb = load_workbook(upload, read_only=True, data_only=False)
+        try:
+            ws = wb.active
+            def header(v):
+                return re.sub(r"[^a-z0-9]+", " ", "".join(
+                    c for c in unicodedata.normalize("NFD", str(v or "").lower())
+                    if unicodedata.category(c) != "Mn")).strip()
+            indexes = None
+            result = {}
+            for n, cells in enumerate(ws.iter_rows(max_col=50), 1):
+                if n > 10020:
+                    raise ValueError("Tệp vượt quá giới hạn 10.000 dòng.")
+                vals = [c.value for c in cells]
+                if indexes is None:
+                    if n > 20:
+                        raise ValueError("Không tìm thấy tiêu đề Mã sinh viên và Họ và tên.")
+                    hs = [header(v) for v in vals]
+                    ci = next((i for i,h in enumerate(hs) if h in {"ma sinh vien","ma sv","mssv","student code"}), None)
+                    ni = next((i for i,h in enumerate(hs) if h in {"ho va ten","ho ten","ten sinh vien","full name"}), None)
+                    if ci is not None and ni is not None:
+                        indexes = (ci, ni)
+                    continue
+                ci, ni = indexes
+                raw, name = vals[ci], vals[ni]
+                if all(v is None or str(v).strip() == "" for v in vals):
+                    continue
+                if cells[ci].data_type == "f" or cells[ni].data_type == "f":
+                    raise ValueError(f"Dòng {n}: không dùng công thức ở cột mã hoặc họ tên.")
+                code = normalize_student_code(raw)
+                name = re.sub(r"\s+", " ", str(name or "").strip())
+                if not code or len(str(raw).strip()) > 64 or not 2 <= len(name) <= 255:
+                    raise ValueError(f"Dòng {n}: mã hoặc họ tên không hợp lệ.")
+                if code in result:
+                    raise ValueError(f"Dòng {n}: trùng mã {code}.")
+                result[code] = name
+            if not result:
+                raise ValueError("Danh sách mới không được để trống.")
+            return result
+        finally:
+            wb.close()
+
+    def roster_plan(cls, desired):
+        current = roster_current(cls)
+        removed = sorted(set(current) - set(desired))
+        added = sorted(set(desired) - set(current))
+        renamed = sorted(c for c in set(current) & set(desired)
+                         if current[c].full_name != desired[c])
+        blockers = []
+        for code in removed:
+            st = current[code]
+            if len(st.enrollments) != 1 or st.enrollments[0].ended_on is not None:
+                blockers.append(f"{code}: có lịch sử hoặc liên kết lớp khác.")
+                continue
+            if any(model.query.filter(getattr(model, field) == code).first()
+                   for model, field in ((Participant,"participant_code"), (ScanLog,"participant_code"),
+                   (WatchSession,"participant_code"), (FunctionalTestRun,"participant_code"),
+                   (ErrorLog,"actor_student_code"))):
+                blockers.append(f"{code}: đã có lịch sử sử dụng.")
+        for code in added:
+            st = Student.query.filter_by(student_code=code).first()
+            if st and any(e.ended_on is None or e.ended_on > utcnow().date() for e in st.enrollments):
+                blockers.append(f"{code}: đã có liên kết lớp hiện tại hoặc tương lai.")
+            elif st and st.full_name != desired[code]:
+                blockers.append(f"{code}: họ tên khác hồ sơ đã có.")
+        for code in renamed:
+            if any(e.school_class_id != cls.id for e in current[code].enrollments):
+                blockers.append(f"{code}: họ tên liên quan hồ sơ lớp khác.")
+        return current, added, removed, renamed, blockers
+
+    def roster_lock():
+        if db.engine.dialect.name == "postgresql":
+            db.session.execute(text("SET LOCAL lock_timeout = '5s'"))
+            db.session.execute(text("LOCK TABLE school_classes, course_classes, class_enrollments, "
+                                    "students, participants, scan_logs, watch_sessions, functional_test_runs, "
+                                    "error_logs IN SHARE ROW EXCLUSIVE MODE"))
+
+    def roster_fingerprint(cls, current):
+        import hashlib
+        data = [(c, s.id, s.full_name, sorted((e.id, e.started_on.isoformat(),
+                 e.ended_on.isoformat() if e.ended_on else "") for e in s.enrollments))
+                for c,s in sorted(current.items())]
+        return hashlib.sha256(json.dumps([cls.id, data], ensure_ascii=False).encode()).hexdigest()
+
+    @app.get("/classes/<int:class_id>/roster.xlsx")
+    @login_required
+    def export_class_roster(class_id):
+        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        if not roster_access(cls, current_user()):
+            abort(403)
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Danh sách sinh viên"
+        ws.append(["Mã sinh viên", "Họ và tên"])
+        for code, st in sorted(roster_current(cls).items()):
+            ws.append([code, st.full_name])
+            for cell in ws[ws.max_row]:
+                cell.data_type = "s"
+        ws.column_dimensions["A"].width = 24
+        ws.column_dimensions["B"].width = 42
+        bio = io.BytesIO()
+        wb.save(bio)
+        bio.seek(0)
+        return send_file(bio, as_attachment=True, download_name=f"{cls.code}_danh_sach.xlsx",
+                         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    @app.post("/classes/<int:class_id>/roster/replace")
+    @login_required
+    def replace_class_roster(class_id):
+        user = current_user()
+        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        if not can_correct_teaching_roster(user, cls):
+            abort(403)
+        # Preview and commit both parse the actual uploaded file; no student data
+        # is stored in client-side sessions. The confirmation binds file and roster hashes.
+        import hashlib
+        from itsdangerous import URLSafeTimedSerializer
+        signer = URLSafeTimedSerializer(current_app.secret_key, salt="roster-replace-v1")
+        try:
+            upload = request.files.get("student_file")
+            if not upload or not upload.filename.lower().endswith(".xlsx"):
+                raise ValueError("Vui lòng chọn file Excel .xlsx.")
+            raw = upload.read(5 * 1024 * 1024 + 1)
+            if len(raw) > 5 * 1024 * 1024:
+                raise ValueError("File Excel vượt quá 5 MB.")
+            desired = roster_strict_excel(io.BytesIO(raw))
+            token = request.form.get("confirmation", "")
+            if token:
+                roster_lock()
+                db.session.expire_all()
+                cls = db.session.get(SchoolClass, class_id) or abort(404)
+                if not can_correct_teaching_roster(user, cls):
+                    abort(403)
+            current, added, removed, renamed, blockers = roster_plan(cls, desired)
+            proof = [user.id, cls.id, hashlib.sha256(raw).hexdigest(), roster_fingerprint(cls, current)]
+            if not token:
+                return jsonify(ok=not blockers, current=len(current), total=len(desired),
+                               added=added, removed=removed, renamed=renamed,
+                               kept=len(set(current)&set(desired))-len(renamed),
+                               blockers=blockers, confirmation=signer.dumps(proof) if not blockers else "")
+            if signer.loads(token, max_age=600) != proof:
+                raise ValueError("Danh sách đã thay đổi hoặc file không khớp. Vui lòng xem trước lại.")
+            if blockers:
+                raise ValueError("Không thể thay thế: " + "; ".join(blockers[:10]))
+            for code in removed:
+                st = current[code]
+                audit_edit(user, "student", st.id, "roster_removed", cls.code, code)
+                # Remove only the erroneous enrollment, retaining master identity.
+                db.session.delete(st.enrollments[0])
+            for code in renamed:
+                st = current[code]
+                audit_edit(user, "student", st.id, "full_name", st.full_name, desired[code])
+                st.full_name = desired[code]
+            for code in added:
+                if add_student_to_school_class(cls, code, desired[code], utcnow().date()) != "added":
+                    raise ValueError(f"Không thể thêm {code}.")
+            db.session.commit()
+            return jsonify(ok=True, message=f"Đã cập nhật: thêm {len(added)}, loại {len(removed)}, sửa tên {len(renamed)}. Sĩ số {len(desired)}.")
+        except Exception as exc:
+            db.session.rollback()
+            from werkzeug.exceptions import HTTPException
+            if isinstance(exc, HTTPException):
+                raise
+            current_app.logger.warning("Roster replacement rejected: %s", type(exc).__name__)
+            return jsonify(ok=False, message=str(exc) if isinstance(exc, ValueError) else
+                           "Không thể xử lý. Vui lòng kiểm tra file và xem trước lại."), 400
 
     @app.post("/classes/<int:class_id>/students/upload")
     @login_required
@@ -5889,7 +6076,6 @@ def register_routes(app):
                 flash("Cần kiểm tra: " + "; ".join(conflicts[:8]), "warning")
         except Exception as exc:
             db.session.rollback()
-            current_app.logger.warning("Student list upload failed: %s", type(exc).__name__)
             flash(f"Không đọc được danh sách sinh viên: {exc}", "danger")
         return redirect(class_management_url(user, school_class))
 
@@ -5918,6 +6104,57 @@ def register_routes(app):
             db.session.rollback()
             flash(f"Không thêm được sinh viên: {exc}", "danger")
         return redirect(class_management_url(user, school_class))
+
+    @app.post("/teaching-classes/<int:class_id>/students/<int:student_id>/correct")
+    @login_required
+    def correct_teaching_student(class_id, student_id):
+        user = current_user()
+        if db.engine.dialect.name == "postgresql":
+            db.session.execute(text("LOCK TABLE school_classes, course_classes, class_enrollments, "
+                                    "students, participants, scan_logs, watch_sessions, functional_test_runs, "
+                                    "error_logs IN SHARE ROW EXCLUSIVE MODE"))
+        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        if not can_correct_teaching_roster(user, cls):
+            abort(403)
+        student = db.session.get(Student, student_id) or abort(404)
+        enrollments = ClassEnrollment.query.filter_by(student_id=student_id).all()
+        here = [e for e in enrollments if e.school_class_id == class_id]
+        if not any(enrollment_active_on(e, utcnow().date()) for e in here):
+            abort(404)
+        action = request.form.get("action")
+        old_code = student.student_code
+        has_history = any(model.query.filter(getattr(model, field) == old_code).first()
+                          for model, field in ((Participant, "participant_code"),
+                          (ScanLog, "participant_code"), (WatchSession, "participant_code"),
+                          (FunctionalTestRun, "participant_code"), (ErrorLog, "actor_student_code")))
+        shared = len(enrollments) != 1 or any(e.ended_on is not None for e in here)
+        if action == "remove":
+            if has_history or shared:
+                flash("Không xóa SV có lịch sử hoặc liên kết khác. Liên hệ GVCN/quản trị viên để xử lý.", "warning")
+            else:
+                audit_edit(user, "student", student.id, "roster_removed", cls.code, old_code)
+                db.session.delete(student)
+                db.session.commit()
+                flash("Đã xóa sinh viên nhập nhầm khỏi danh sách.", "success")
+        elif action == "edit":
+            code = normalize_student_code(request.form.get("student_code", ""))
+            name = re.sub(r"\s+", " ", (request.form.get("full_name") or "").strip())
+            if not code or len(code) > 64 or not 2 <= len(name) <= 255:
+                flash("Mã hoặc họ tên sinh viên không hợp lệ.", "warning")
+            elif shared:
+                flash("Sinh viên có lịch sử lớp khác; liên hệ GVCN để chỉnh sửa.", "warning")
+            elif code != old_code and (has_history or Student.query.filter_by(student_code=code).first()):
+                flash("Không đổi mã đã có lịch sử hoặc trùng mã sinh viên khác.", "warning")
+            else:
+                audit_edit(user, "student", student.id, "student_code", old_code, code)
+                audit_edit(user, "student", student.id, "full_name", student.full_name, name)
+                student.student_code = code
+                student.full_name = name
+                db.session.commit()
+                flash("Đã cập nhật thông tin sinh viên.", "success")
+        else:
+            abort(400)
+        return redirect(url_for("teaching_classes_page") + f"#lop-{class_id}")
 
     @app.post("/classes/<int:class_id>/students/<int:student_id>/edit")
     @login_required

@@ -6,7 +6,7 @@
     {% if me.role == 'admin' and not own_classes %}
       <div class="text-muted">Lớp được tạo tự động từ thông tin khai báo của GVCN; Quản trị viên theo dõi sĩ số thực tế. Danh sách sinh viên và biến động lớp do giảng viên chủ nhiệm quản lý.</div>
     {% elif teaching_only %}
-      <div class="text-muted">Giảng viên đang dạy lớp được bổ sung danh sách sinh viên ban đầu nếu lớp chưa có danh sách. Khi đã có danh sách, GVCN quản lý các thay đổi.</div>
+      <div class="text-muted">Giảng viên được xem danh sách lớp đang dạy. GVCN hoặc giảng viên duy nhất phụ trách lớp chưa có GVCN được hiệu chỉnh danh sách; lớp dùng chung do GVCN quản lý.</div>
     {% else %}
       <div class="text-muted">Quản lý sinh viên lớp chủ nhiệm bằng mã sinh viên do Nhà trường cấp.</div>
     {% endif %}
@@ -98,20 +98,67 @@
             <td>{{ item.course_names | join(', ') }}</td>
             <td class="text-center">{{ item.current_size }}</td>
             <td>
-              {% if item.can_seed %}
               <details>
-                <summary class="text-primary fw-semibold">Tải danh sách SV ban đầu từ Excel</summary>
+                <summary class="text-primary fw-semibold">Xem danh sách SV ({{ item.current_size }})</summary>
+                <div class="mt-2">
+                {% for st in item.student_rows %}
+                  <div class="border-bottom py-2 small">
+                    <strong>{{ loop.index }}. {{ st.student_code }}</strong> — {{ st.full_name }}
+                    {% if item.can_correct %}
+                    <details class="mt-1"><summary>Chỉnh sửa</summary>
+                      <form method="post" action="{{ url_for('correct_teaching_student', class_id=cls.id, student_id=st.id) }}" class="d-grid gap-1 mt-1">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <label>Mã SV<input class="form-control form-control-sm" name="student_code" value="{{ st.student_code }}" required maxlength="64"></label>
+                        <label>Họ tên<input class="form-control form-control-sm" name="full_name" value="{{ st.full_name }}" required maxlength="255"></label>
+                        <button name="action" value="edit" class="btn btn-outline-primary btn-sm">Lưu chỉnh sửa</button>
+                      </form>
+                      <form method="post" action="{{ url_for('correct_teaching_student', class_id=cls.id, student_id=st.id) }}" class="mt-1" onsubmit="return confirm('Xóa sinh viên nhập nhầm? Hệ thống sẽ chặn nếu có lịch sử hoặc liên kết khác.');">
+                        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                        <button name="action" value="remove" class="btn btn-outline-danger btn-sm">Xóa SV nhập nhầm</button>
+                      </form>
+                    </details>
+                    {% endif %}
+                  </div>
+                {% else %}<div class="text-muted small">Chưa có sinh viên đang học.</div>{% endfor %}
+                </div>
+              </details>
+              <a class="btn btn-outline-secondary btn-sm mt-2" href="{{ url_for('export_class_roster', class_id=cls.id) }}">Tải danh sách hiện tại (.xlsx)</a>
+              {% if item.can_correct %}
+              <details class="mt-2">
+                <summary class="text-danger fw-semibold">Thay thế toàn bộ danh sách bằng Excel</summary>
+                <form method="post" enctype="multipart/form-data" action="{{ url_for('replace_class_roster', class_id=cls.id) }}" class="mt-2 d-grid gap-2 roster-replace-form">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input type="file" class="form-control form-control-sm" name="student_file" accept=".xlsx" required>
+                  <small class="text-muted">Sửa file tải xuống rồi tải lại. SV có lịch sử không được loại bỏ tự động.</small>
+                  <button type="submit" class="btn btn-outline-primary btn-sm">Xem trước thay đổi</button>
+                  <button type="button" class="btn btn-danger btn-sm roster-confirm" disabled>Xác nhận thay thế</button>
+                  <div class="small roster-result" role="status" aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></div>
+                </form>
+              </details>
+              {% endif %}
+              {% if item.can_seed %}
+              <details class="mt-2">
+                <summary class="text-primary fw-semibold">{{ 'Tải Excel bổ sung' if item.student_rows else 'Tải danh sách SV ban đầu từ Excel' }}</summary>
                 <form method="post" enctype="multipart/form-data" action="{{ url_for('upload_class_students', class_id=cls.id) }}" class="mt-2 d-grid gap-2">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                   <label class="form-label mb-0 small fw-semibold">Tệp Excel (.xlsx)</label>
                   <input class="form-control form-control-sm" type="file" name="student_file" accept=".xlsx" required>
                   <label class="form-label mb-0 small fw-semibold">Ngày bắt đầu có hiệu lực</label>
                   <input class="form-control form-control-sm" type="date" name="effective_date" value="{{ today.isoformat() }}" required>
-                  <button class="btn btn-primary btn-sm">Tải danh sách lên</button>
+                  <button class="btn btn-primary btn-sm">Tải lên và bổ sung</button>
+                </form>
+              </details>
+              <details class="mt-2"><summary class="text-primary small">Thêm một sinh viên</summary>
+                <form method="post" action="{{ url_for('add_class_student', class_id=cls.id) }}" class="mt-2 d-grid gap-1">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <input class="form-control form-control-sm" name="student_code" placeholder="Mã sinh viên" maxlength="64" required>
+                  <input class="form-control form-control-sm" name="full_name" placeholder="Họ và tên" maxlength="255" required>
+                  <input type="date" class="form-control form-control-sm" name="effective_date" value="{{ today.isoformat() }}" required>
+                  <button class="btn btn-outline-primary btn-sm">Thêm sinh viên</button>
                 </form>
               </details>
               {% else %}
-              <span class="text-muted small">GVCN quản lý danh sách SV</span>
+              <span class="text-muted small">Liên hệ GVCN để chỉnh sửa danh sách.</span>
               {% endif %}
             </td>
             <td>
@@ -227,4 +274,52 @@
   {% endfor %}
   {% endif %}
 {% endif %}
+<script>
+document.querySelectorAll('.roster-replace-form').forEach(form => {
+  const file = form.querySelector('[name="student_file"]');
+  const result = form.querySelector('.roster-result');
+  const confirmButton = form.querySelector('.roster-confirm');
+  const previewButton = form.querySelector('[type="submit"]');
+  let token = '', busy = false;
+  file.addEventListener('change', () => { token = ''; confirmButton.disabled = true; result.textContent = ''; });
+  async function send(commit) {
+    if (busy || !form.reportValidity() || (commit && !token)) return;
+    busy = true; previewButton.disabled = true; confirmButton.disabled = true; file.disabled = true;
+    try {
+      file.disabled = false;
+      const data = new FormData(form);
+      file.disabled = true;
+      if (commit) data.append('confirmation', token);
+      const response = await fetch(form.action, {method:'POST', body:data, credentials:'same-origin'});
+      const body = await response.json();
+      token = '';
+      if (commit && body.ok) {
+        result.textContent = body.message;
+        alert(body.message);
+        window.location.reload();
+        return;
+      }
+      if (!response.ok || body.message) {
+        result.textContent = body.message || 'Không thể xử lý.';
+        return;
+      }
+      const lines = ['Sĩ số hiện tại: '+body.current+' | Danh sách mới: '+body.total,
+        'Giữ nguyên: '+body.kept, 'Thêm: '+body.added.length+' — '+body.added.join(', '),
+        'Loại: '+body.removed.length+' — '+body.removed.join(', '),
+        'Sửa tên: '+body.renamed.length+' — '+body.renamed.join(', ')];
+      if (body.blockers.length) lines.push('Không thể thay thế:', ...body.blockers);
+      result.textContent = lines.join('\n');
+      token = body.confirmation || '';
+    } catch (err) {
+      token = ''; result.textContent = 'Không nhận được kết quả. Hãy tải lại trang và kiểm tra danh sách trước khi thử lại.';
+    } finally {
+      busy = false; previewButton.disabled = false; file.disabled = false; confirmButton.disabled = !token;
+    }
+  }
+  form.addEventListener('submit', event => { event.preventDefault(); send(false); });
+  confirmButton.addEventListener('click', () => {
+    if (window.confirm('Xác nhận cập nhật toàn bộ danh sách theo kết quả xem trước?')) send(true);
+  });
+});
+</script>
 {% endblock %}
