@@ -3639,6 +3639,35 @@ def register_routes(app):
         if not QrCode.query.filter_by(course_id=course.id, owner_id=user.id, active=True).first():
             flash("Môn học/mô đun chưa có mã QR đang hoạt động do bạn tạo. Chưa thể chia sẻ.", "warning")
             return redirect(url_for("courses_page") + f"#course-{course_id}")
+        action = request.form.get("share_action", "")
+        if action:
+            if action not in {"grant", "revoke", "clear"}:
+                return jsonify(ok=False, message="Thao tác không hợp lệ."), 400
+            try:
+                if action == "clear":
+                    CourseQrShare.query.filter_by(course_id=course.id).delete(synchronize_session=False)
+                else:
+                    lecturer_id = request.form.get("lecturer_id", type=int)
+                    if not lecturer_id or lecturer_id == user.id:
+                        return jsonify(ok=False, message="Giảng viên không hợp lệ."), 400
+                    grant = CourseQrShare.query.filter_by(course_id=course.id, lecturer_id=lecturer_id).first()
+                    if action == "grant":
+                        lecturer = User.query.filter(User.id == lecturer_id,
+                            User.role.in_(["admin", "lecturer"]), User.profile_completed.is_(True)).first()
+                        if lecturer is None:
+                            return jsonify(ok=False, message="Giảng viên không hợp lệ."), 400
+                        if grant is None:
+                            db.session.add(CourseQrShare(course_id=course.id, lecturer_id=lecturer_id, granted_by=user.id))
+                    elif grant is not None:
+                        db.session.delete(grant)
+                db.session.flush()
+                granted = [g.lecturer_id for g in CourseQrShare.query.filter_by(course_id=course.id).all()]
+                db.session.commit()
+                return jsonify(ok=True, granted_ids=granted)
+            except Exception:
+                db.session.rollback()
+                current_app.logger.exception("Unable to update QR sharing")
+                return jsonify(ok=False, message="Không lưu được quyền chia sẻ QR. Vui lòng thử lại."), 500
         raw = request.form.getlist("lecturer_ids")
         if any(not x.isdecimal() or len(x) > 10 for x in raw):
             abort(400)

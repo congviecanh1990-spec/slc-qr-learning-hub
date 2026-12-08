@@ -81,19 +81,19 @@
           <td>
             {% if c.id in shareable_course_ids %}
             {% set granted_ids = c.qr_shares|map(attribute='lecturer_id')|list %}
-            <form method="post" action="{{ url_for('set_course_qr_shares', course_id=c.id) }}" class="d-grid gap-1">
+            <form method="post" action="{{ url_for('set_course_qr_shares', course_id=c.id) }}" class="d-grid gap-1 qr-share-form">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <div class="dropdown">
-                <button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle w-100" data-bs-toggle="dropdown" data-bs-auto-close="outside">Chọn giảng viên</button>
+                <button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle w-100" data-bs-toggle="dropdown" data-bs-auto-close="outside" data-share-label="1">{{ 'Đã chọn ' ~ granted_ids|length ~ ' GV' if granted_ids else 'Chọn giảng viên' }}</button>
                 <div class="dropdown-menu p-2 shadow" style="max-height:260px;overflow-y:auto;min-width:240px">
                   {% for gv in share_lecturers if gv.id != c.owner_id %}
-                  <label class="dropdown-item"><input type="checkbox" class="form-check-input me-2" name="lecturer_ids" value="{{ gv.id }}" {{ 'checked' if gv.id in granted_ids else '' }}>{{ gv.name or gv.email }}{% if gv.lecturer_code %} ({{ gv.lecturer_code }}){% endif %}</label>
+                  <label class="dropdown-item"><input type="checkbox" class="form-check-input me-2" name="lecturer_ids" data-share-checkbox="1" value="{{ gv.id }}" {{ 'checked' if gv.id in granted_ids else '' }}>{{ gv.name or gv.email }}{% if gv.lecturer_code %} ({{ gv.lecturer_code }}){% endif %}</label>
                   {% else %}<span class="small text-muted">Chưa có giảng viên khác.</span>{% endfor %}
                 </div>
               </div>
-              <button type="submit" class="btn btn-outline-primary btn-sm">Lưu chia sẻ QR</button>
+              <button type="button" class="btn btn-outline-danger btn-sm qr-share-clear" {{ 'disabled' if not granted_ids else '' }}>Bỏ chia sẻ QR</button>
+              <div class="small text-danger qr-share-error" role="alert" hidden></div>
             </form>
-            <div class="small text-muted mt-1">{% if granted_ids %}Đã chia sẻ: {% for g in c.qr_shares %}{{ g.lecturer.name or g.lecturer.email }}{% if not loop.last %}, {% endif %}{% endfor %}{% else %}Chưa chia sẻ trực tiếp{% endif %}</div>
             {% endif %}
           </td>
           {% if me.role == 'admin' %}
@@ -144,4 +144,45 @@
   </table></div>
 </div>
 {% endif %}
+<script>
+document.querySelectorAll('.qr-share-form').forEach(form => {
+  const boxes = [...form.querySelectorAll('[data-share-checkbox]')];
+  const clear = form.querySelector('.qr-share-clear');
+  const label = form.querySelector('[data-share-label]');
+  const error = form.querySelector('.qr-share-error');
+  let grants = new Set(boxes.filter(b => b.checked).map(b => Number(b.value)));
+  let busy = false;
+  function render() {
+    boxes.forEach(b => { b.checked = grants.has(Number(b.value)); b.disabled = busy; });
+    clear.disabled = busy || grants.size === 0;
+    label.textContent = busy ? 'Đang cập nhật…' : grants.size ? 'Đã chọn '+grants.size+' GV' : 'Chọn giảng viên';
+  }
+  async function save(action, id) {
+    if (busy) return;
+    busy = true; error.hidden = true; render();
+    try {
+      const data = new FormData();
+      data.append('csrf_token', form.querySelector('[name="csrf_token"]').value);
+      data.append('share_action', action);
+      if (id != null) data.append('lecturer_id', String(id));
+      const res = await fetch(form.action, {method:'POST',body:data,credentials:'same-origin'});
+      if (!res.headers.get('content-type')?.includes('application/json')) throw new Error('Không cập nhật được. Hãy tải lại trang để kiểm tra quyền chia sẻ.');
+      const body = await res.json();
+      if (!res.ok || !body.ok) throw new Error(body.message || 'Không cập nhật được quyền chia sẻ.');
+      grants = new Set(body.granted_ids.map(Number));
+    } catch (err) {
+      error.textContent = err.message;
+      error.hidden = false;
+    } finally {
+      busy = false; render();
+    }
+  }
+  form.addEventListener('submit', e => e.preventDefault());
+  boxes.forEach(b => b.addEventListener('change', () => save(b.checked ? 'grant' : 'revoke', Number(b.value))));
+  clear.addEventListener('click', () => {
+    if (confirm('Bỏ chia sẻ QR trực tiếp cho tất cả giảng viên đã chọn của môn học này?')) save('clear');
+  });
+  render();
+});
+</script>
 {% endblock %}
