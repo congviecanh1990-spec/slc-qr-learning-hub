@@ -23,7 +23,7 @@ from flask import (
     Flask, Response, abort, current_app, flash, jsonify, redirect, has_request_context,
     render_template, request, send_file, session, url_for
 )
-from flask_wtf.csrf import CSRFProtect
+from flask_wtf.csrf import CSRFProtect, CSRFError, generate_csrf
 from sqlalchemy import func, text, DateTime, inspect, or_, and_, select, union_all, literal, case
 from werkzeug.middleware.proxy_fix import ProxyFix
 from sqlalchemy.orm import aliased
@@ -6647,15 +6647,37 @@ def register_routes(app):
 
         return redirect(class_management_url(user, school_class))
 
+    @app.errorhandler(CSRFError)
+    def research_csrf_error(error):
+        if request.endpoint != "research_page" or request.form.get("form_type") != "manual_pair_cell":
+            return error.get_response()
+        user = current_user()
+        if not user or request.form.get("actor_id") != str(user.id):
+            return jsonify(ok=False, message="Phiên đã thay đổi. Hãy đăng nhập lại đúng tài khoản ở tab khác."), 401
+        if user.role != "admin":
+            return jsonify(ok=False, message="Chỉ quản trị viên được lưu số liệu."), 403
+        # Issue a new token only. The next POST must still pass normal CSRF checks.
+        response = jsonify(ok=False, refresh_csrf=generate_csrf(),
+                           message="Mã xác thực không hợp lệ. Vui lòng thử lưu lại.")
+        response.headers["Cache-Control"] = "no-store"
+        return response, 400
+
     @app.route("/research", methods=["GET", "POST"])
     @login_required
     def research_page():
         user = current_user()
+        is_cell = request.method == "POST" and request.form.get("form_type") == "manual_pair_cell"
+        if is_cell:
+            if not user or request.form.get("actor_id", str(user.id)) != str(user.id):
+                return jsonify(ok=False, message="Vui lòng đăng nhập lại đúng tài khoản ở tab khác."), 401
+            if user.role != "admin":
+                return jsonify(ok=False, message="Chỉ quản trị viên được lưu số liệu."), 403
         if user.role != "admin":
             flash("Bạn không có quyền truy cập chức năng này. Chức năng chỉ dành cho Quản trị viên.", "warning")
             return redirect(url_for("index"))
 
-        ensure_research_comparison_schema()
+        if not is_cell:
+            ensure_research_comparison_schema()
 
         if request.method == "POST":
             form_type = request.form.get("form_type")
@@ -6677,12 +6699,14 @@ def register_routes(app):
                     values["observer_id"] = user.id
                     values["updated_at"] = utcnow().isoformat()
                     save_research_setting(key, json.dumps(values, ensure_ascii=False))
-                    db.session.commit()
+                    db.session.flush()
                     rows = manual_research_rows(user)
                     groups = [manual_research_summary([r for r in rows if r["kind"] == kind])
                               for kind, label in RESEARCH_PAIR_KINDS]
                     totals = manual_research_summary(rows)
-                    return jsonify(ok=True, value=values[field], groups=groups, totals=totals)
+                    response = jsonify(ok=True, value=values[field], groups=groups, totals=totals)
+                    db.session.commit()
+                    return response
                 elif form_type == "manual_pair_row":
                     key = request.form.get("row_key", "")
                     row = next((r for r in manual_research_rows(user) if r["key"] == key), None)
@@ -6704,8 +6728,10 @@ def register_routes(app):
             except Exception as exc:
                 db.session.rollback()
                 if form_type == "manual_pair_cell":
-                    return jsonify(ok=False, message=str(exc) if isinstance(exc, ValueError) else
-                                   "Không lưu được số liệu. Vui lòng thử lại."), 400
+                    if isinstance(exc, ValueError):
+                        return jsonify(ok=False, message=str(exc)), 400
+                    current_app.logger.exception("Research cell save failed")
+                    return jsonify(ok=False, message="Máy chủ chưa lưu được số liệu. Hãy thử lại."), 500
                 flash(f"Không lưu được dữ liệu: {exc}", "danger")
             return redirect(url_for("research_page"))
 
