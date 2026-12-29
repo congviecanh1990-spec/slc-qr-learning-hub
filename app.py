@@ -37,7 +37,7 @@ from models import (
 )
 from security import encrypt_json, decrypt_json
 from analytics_excel import make_analytics_workbook
-from lecturer_usage import lecturer_usage_rows
+from lecturer_usage import lecturer_usage_rows, current_teaching_pair
 from research_comparison import (
     RESEARCH_PAIR_KINDS, RESEARCH_PAIR_KIND_NAMES, validate_pair_form,
     normalize_kind, pair_metrics, video_coverage, accepted_webapp_measurement,
@@ -141,7 +141,7 @@ def watch_status_label(watch, threshold: float) -> str:
     return "Hoàn thành" if valid_watch_completion(watch, threshold) else "Chưa hoàn thành"
 
 
-def best_watch_completed_expr(student_code, video_id, threshold: float):
+def best_watch_completed_expr(student_code, video_id, threshold: float, *, current_only=False):
     """Đã có BẤT KỲ phiên xem hợp lệ >= ngưỡng cho SV và video này.
 
     Sử dụng dữ liệu thực tế của các phiên cũ thay vì cờ completed cũ;
@@ -150,6 +150,7 @@ def best_watch_completed_expr(student_code, video_id, threshold: float):
     """
     previous = aliased(WatchSession)
     return (select(previous.id).where(
+        current_teaching_pair(previous) if current_only else literal(True),
         previous.role == "SV", previous.participant_code == student_code,
         previous.video_id == video_id, previous.video_id.isnot(None),
         previous.duration_seconds > 0, previous.estimated_watch_seconds > 0,
@@ -157,10 +158,11 @@ def best_watch_completed_expr(student_code, video_id, threshold: float):
     ).correlate_except(previous).exists())
 
 
-def best_watch_started_expr(student_code, video_id):
+def best_watch_started_expr(student_code, video_id, *, current_only=False):
     """SV đã thực sự xem >0,5 giây trong ít nhất một phiên của video."""
     previous = aliased(WatchSession)
     return (select(previous.id).where(
+        current_teaching_pair(previous) if current_only else literal(True),
         previous.role == "SV", previous.participant_code == student_code,
         previous.video_id == video_id, previous.video_id.isnot(None),
         previous.estimated_watch_seconds > 0.5,
@@ -326,7 +328,7 @@ def student_scan_metrics(user, course_id=None, class_code="", qr_id=None, studen
         func.sum(case((ScanLog.success.is_(True), 1), else_=0)),
         func.sum(case((ScanLog.success.is_(False), 1), else_=0)),
     ).select_from(ScanLog).join(QrCode, ScanLog.qr_id == QrCode.id)
-     .filter(ScanLog.role == "SV"))
+     .filter(ScanLog.role == "SV", current_teaching_pair(ScanLog)))
     if user.role != "admin":
         query = query.filter(managed_qr_scope(user.id))
     if course_id is not None:
@@ -361,7 +363,7 @@ def student_qr_breakdown_query(user, course_id=None, class_code="", qr_id=None,
         func.sum(case((ScanLog.success.is_(True), 1), else_=0)).label("successful"),
         func.sum(case((ScanLog.success.is_(False), 1), else_=0)).label("unsuccessful"),
     ).select_from(ScanLog).join(QrCode, QrCode.id == ScanLog.qr_id)
-     .filter(ScanLog.role == "SV"))
+     .filter(ScanLog.role == "SV", current_teaching_pair(ScanLog)))
     if user.role != "admin":
         query = query.filter(managed_qr_scope(user.id))
     if course_id is not None:
@@ -447,6 +449,9 @@ def student_video_activity_query(user, threshold: float, course_id=None, class_c
             ScanLog.video_id.is_(None), QrCode.playlist_id.isnot(None),
             Video.is_available.is_(True), Video.embeddable.isnot(False),
             or_(Video.privacy_status.is_(None), Video.privacy_status != "private")))
+    watch_facts = watch_facts.where(current_teaching_pair(WatchSession))
+    direct = direct.where(current_teaching_pair(ScanLog))
+    playlists = playlists.where(current_teaching_pair(ScanLog))
     if user.role != "admin":
         ownership = managed_qr_scope(user.id)
         watch_facts = watch_facts.where(ownership)
@@ -487,22 +492,22 @@ def student_video_activity_query(user, threshold: float, course_id=None, class_c
     # Bộ lọc QR xác định các video trong phạm vi; không làm giảm thành tích cũ.
     previous_open = aliased(WatchSession)
     global_open_count = (select(func.count(previous_open.id)).where(
-        previous_open.role == "SV", previous_open.participant_code == grouped.c.code,
+        current_teaching_pair(previous_open), previous_open.role == "SV", previous_open.participant_code == grouped.c.code,
         previous_open.video_id == grouped.c.media_key,
         previous_open.estimated_watch_seconds > 0.5,
     ).correlate_except(previous_open).scalar_subquery())
     previous_best = aliased(WatchSession)
     global_best_seconds = (select(func.max(previous_best.estimated_watch_seconds)).where(
-        previous_best.role == "SV", previous_best.participant_code == grouped.c.code,
+        current_teaching_pair(previous_best), previous_best.role == "SV", previous_best.participant_code == grouped.c.code,
         previous_best.video_id == grouped.c.media_key,
     ).correlate_except(previous_best).scalar_subquery())
     return (db.session.query(
         grouped.c.code, grouped.c.media_key, grouped.c.latest_at,
         global_open_count.label("open_count"),
         func.coalesce(global_best_seconds, grouped.c.best_watch_seconds).label("best_watch_seconds"),
-        case((best_watch_started_expr(grouped.c.code, grouped.c.media_key), 1),
+        case((best_watch_started_expr(grouped.c.code, grouped.c.media_key, current_only=True), 1),
              else_=grouped.c.started).label("started"),
-        case((best_watch_completed_expr(grouped.c.code, grouped.c.media_key, threshold), 1),
+        case((best_watch_completed_expr(grouped.c.code, grouped.c.media_key, threshold, current_only=True), 1),
              else_=grouped.c.completed).label("completed"),
         newest.c.class_code, Course, QrCode, Video,
     ).join(newest, and_(newest.c.code == grouped.c.code,
@@ -2210,15 +2215,15 @@ def catalog_admin_statistics():
     return out
 
 
-def apply_catalog_name_change(actor: User, field: str, old: str, new: str):
+def apply_catalog_name_change(actor: User, field: str, old: str, new: str, *, remove=False):
     """Rename or merge a shared label, never delete dependent users/courses.
 
     Work on all records, not just active ones. Synchronize legacy unit_name.
     Caller commits as one transaction after successful update.
     """
     old_key = normalized_catalog_name(old).casefold()
-    target = normalized_catalog_name(new)
-    if field not in {"department_name", "faculty_name"} or not old_key or not target or len(target) > 255:
+    target = "" if remove else normalized_catalog_name(new)
+    if field not in {"department_name", "faculty_name"} or not old_key or (not remove and not target) or len(target) > 255:
         raise ValueError("Tên khoa hoặc bộ môn không hợp lệ.")
     count_users = count_courses = 0
     for profile in User.query.all():
@@ -5281,7 +5286,7 @@ def register_routes(app):
         if export_section not in {"", "system", "lecturers", "scans", "videos"}:
             abort(400)
         course_q = Course.query.filter(Course.active.is_(True))
-        qr_q = QrCode.query.filter(QrCode.active.is_(True), QrCode.course_id.isnot(None))
+        qr_q = QrCode.query.filter(QrCode.active.is_(True), QrCode.course_id.in_(select(Course.id).where(Course.active.is_(True))))
         if user.role != "admin":
             course_q = course_q.filter(Course.owner_id == user.id)
             qr_q = qr_q.filter(managed_qr_scope(user.id))
@@ -5428,10 +5433,10 @@ def register_routes(app):
                 if roster_codes:
                     roster_scans = db.session.query(ScanLog.participant_code).filter(
                         ScanLog.role == "SV", ScanLog.qr_id == selected_qr.id,
-                        ScanLog.class_code == selected_class.code,
+                        ScanLog.class_code == selected_class.code, ScanLog.course_id == selected_qr.course_id,
                         ScanLog.success.is_(True), ScanLog.participant_code.in_(roster_codes))
                     roster_watches = db.session.query(WatchSession.participant_code, WatchSession.video_id).filter(
-                        WatchSession.role == "SV", WatchSession.video_id.isnot(None),
+                        WatchSession.role == "SV", current_teaching_pair(WatchSession), WatchSession.video_id.isnot(None),
                         valid_watch_completion_expr(current_app.config["COMPLETION_THRESHOLD"]), WatchSession.participant_code.in_(roster_codes))
                     valid_scan_codes = {r[0] for r in roster_scans.distinct().all()}
                     completed_pairs = {(r[0], r[1]) for r in roster_watches.distinct().all()}
@@ -7034,6 +7039,31 @@ def register_routes(app):
             abort(403)
         catalog = catalog_admin_statistics()
         return render_template("organization_catalog.html", catalog=catalog)
+
+    @app.post("/admin/catalog/delete")
+    @login_required
+    def delete_shared_catalog():
+        actor = current_user()
+        if actor.role != "admin":
+            abort(403)
+        field = request.form.get("field", "")
+        old = request.form.get("old_value", "")
+        if request.form.get("confirmed") != "yes":
+            abort(400)
+        try:
+            users, courses = apply_catalog_name_change(actor, field, old, "", remove=True)
+            if (users, courses) != (request.form.get("users", type=int), request.form.get("courses", type=int)):
+                raise ValueError("Danh mục đã thay đổi. Vui lòng kiểm tra lại trước khi xóa.")
+            db.session.commit()
+            flash(f"Đã gỡ tên “{old}” khỏi {users} hồ sơ giảng viên và {courses} môn học/mô đun.", "success")
+        except ValueError as exc:
+            db.session.rollback()
+            flash(str(exc), "warning")
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception("Admin catalog removal failed")
+            flash("Chưa thể xóa tên. Dữ liệu cũ được giữ nguyên.", "danger")
+        return redirect(url_for("organization_catalog_page"))
 
     @app.post("/admin/catalog/rename")
     @login_required
