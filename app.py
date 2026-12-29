@@ -667,43 +667,122 @@ def class_management_url(user, school_class):
     return url_for("classes_page") if user.role == "admin" else url_for("teaching_classes_page") + anchor
 
 
-def unused_school_class_reason(school_class):
-    """Only empty, unreferenced catalog entries may be permanently deleted."""
-    if school_class.homeroom_teacher_id is not None:
-        return "Lớp còn GVCN."
-    if CourseClass.query.filter_by(school_class_id=school_class.id, active=True).first():
-        return "Lớp còn liên kết môn học/giảng viên."
-    if ClassEnrollment.query.filter_by(school_class_id=school_class.id).first():
-        return "Lớp có danh sách hoặc lịch sử sinh viên."
-    if HomeroomChange.query.filter_by(school_class_id=school_class.id).first():
-        return "Lớp có lịch sử chủ nhiệm."
-    if CourseClassTransfer.query.join(CourseClass).filter(CourseClass.school_class_id == school_class.id).first():
-        return "Lớp có lịch sử bàn giao."
-    for model, field in ((Participant, "class_code"), (ScanLog, "class_code"),
-                         (WatchSession, "class_code"), (ErrorLog, "actor_class_code"),
-                         (FunctionalTestRun, "participant_class_code")):
-        if model.query.filter(getattr(model, field) == school_class.code).first():
-            return "Lớp có dữ liệu lịch sử thực nghiệm."
-    return None
+def class_assignments(class_id=None):
+    q = (db.session.query(CourseClass.school_class_id, Course.name, User.name, User.email)
+         .join(Course, Course.id == CourseClass.course_id)
+         .outerjoin(User, User.id == func.coalesce(CourseClass.assigned_lecturer_id, Course.owner_id))
+         .filter(Course.active.is_(True), CourseClass.active.is_(True)))
+    if class_id is not None:
+        q = q.filter(CourseClass.school_class_id == class_id)
+    return q.order_by(Course.name)
 
 
-def delete_unused_school_class(class_id, user):
-    # PostgreSQL table locks serialize eligibility checks against concurrent writes,
-    # including changes to history tables whose class codes are not foreign keys.
+def purge_class(cls, actor):
+    """Called only after locking and validating the class. Never commit partial cleanup."""
+    cid, code = cls.id, cls.code
+    if not code or not code.strip():
+        raise ValueError("Mã lớp trống. Không thể xác định dữ liệu để xóa.")
+    students = Student.query.join(ClassEnrollment).filter(ClassEnrollment.school_class_id == cid).distinct().all()
+    links = CourseClass.query.filter_by(school_class_id=cid).all()
+    link_ids = [x.id for x in links]
+    def remove(query):
+        query.delete(synchronize_session=False)
+
+    # Legacy migration runs again at startup. Only remove matching legacy records.
+    aliases = {cls.name.strip().casefold()}
+    for edit in EditHistory.query.filter_by(entity_kind="school_class", entity_id=cid, field="name"):
+        if edit.old_value:
+            aliases.add(edit.old_value.strip().casefold())
+    other_names = {n.strip().casefold() for n, in db.session.query(SchoolClass.name).filter(SchoolClass.id != cid)}
+    for old in ClassGroup.query.filter(ClassGroup.course_id.in_([x.course_id for x in links])):
+        key = old.name.strip().casefold()
+        if key in aliases and key not in other_names:
+            db.session.delete(old)
+    db.session.flush()
+    remove(WatchEvent.query.filter(WatchEvent.watch_session_id.in_(
+        select(WatchSession.id).where(WatchSession.class_code == code))))
+    for model, column in ((WatchSession, WatchSession.class_code), (ScanLog, ScanLog.class_code),
+                          (Participant, Participant.class_code), (ErrorLog, ErrorLog.actor_class_code),
+                          (FunctionalTestRun, FunctionalTestRun.participant_class_code)):
+        remove(model.query.filter(column == code))
+    remove(CourseClassTransfer.query.filter(CourseClassTransfer.course_class_id.in_(link_ids)))
+    remove(EditHistory.query.filter(or_(
+        and_(EditHistory.entity_kind == "course_class", EditHistory.entity_id.in_(link_ids)),
+        and_(EditHistory.entity_kind == "school_class", EditHistory.entity_id == cid),
+        and_(EditHistory.entity_kind == "student", EditHistory.field == "roster_removed",
+             EditHistory.old_value == code))))
+    remove(HomeroomChange.query.filter_by(school_class_id=cid))
+    remove(CourseClass.query.filter_by(school_class_id=cid))
+    remove(ClassEnrollment.query.filter_by(school_class_id=cid))
+    # Batch checks keep the transaction short even for a large roster.
+    candidates = {st.student_code: st.id for st in students}
+    if candidates:
+        protected = {sid for sid, in db.session.query(ClassEnrollment.student_id)
+                     .filter(ClassEnrollment.student_id.in_(list(candidates.values())))}
+        for column in (Participant.participant_code, ScanLog.participant_code,
+                       WatchSession.participant_code, FunctionalTestRun.participant_code,
+                       ErrorLog.actor_student_code, SurveyResult.respondent_code):
+            protected.update(candidates[value] for value, in db.session.query(column)
+                             .filter(column.in_(list(candidates))).distinct())
+        orphan_ids = set(candidates.values()) - protected
+        if orphan_ids:
+            remove(EditHistory.query.filter(EditHistory.entity_kind == "student",
+                                            EditHistory.entity_id.in_(orphan_ids)))
+            remove(Student.query.filter(Student.id.in_(orphan_ids)))
+    remove(SchoolClass.query.filter_by(id=cid))
+    # Keep only an administrative action record with no class name or roster.
+    audit_edit(actor, "class_purge", cid, "permanent", "1", "0")
+
+
+def change_class_state(actor, cid, form):
+    if actor.role != "admin":
+        abort(403)
+    mode = form.get("mode")
+    if mode not in ("archive", "purge", "restore"):
+        abort(400)
     if db.engine.dialect.name == "postgresql":
-        db.session.execute(text("LOCK TABLE school_classes, course_classes, class_enrollments, "
-                                "homeroom_changes, course_class_transfers, participants, scan_logs, "
-                                "watch_sessions, error_logs, functional_test_runs IN SHARE ROW EXCLUSIVE MODE"))
-    cls = SchoolClass.query.filter_by(id=class_id).with_for_update().first()
-    if cls is None:
-        return False, "Lớp không còn tồn tại."
-    reason = unused_school_class_reason(cls)
-    if reason:
-        return False, reason
-    name = cls.name
-    audit_edit(user, "school_class", cls.id, "deleted", name, "True")
-    db.session.delete(cls)
-    return True, name
+        db.session.execute(text("SELECT pg_advisory_xact_lock(48191271)"))
+        db.session.execute(text("LOCK TABLE school_classes, courses, course_classes, class_groups, "
+                                "class_enrollments IN SHARE ROW EXCLUSIVE MODE"))
+        if mode == "purge":
+            db.session.execute(text("LOCK TABLE homeroom_changes, course_class_transfers, students, "
+                                    "participants, scan_logs, watch_sessions, watch_events, error_logs, "
+                                    "functional_test_runs, edit_history, survey_results IN SHARE ROW EXCLUSIVE MODE"))
+    cls = SchoolClass.query.filter_by(id=cid).with_for_update().first()
+    if not cls or cls.code != form.get("code") or cls.name != form.get("name"):
+        raise ValueError("Thông tin lớp đã thay đổi. Vui lòng tải lại danh sách.")
+    if cls.active == (mode == "restore"):
+        raise ValueError("Trạng thái lớp đã thay đổi. Vui lòng kiểm tra lại.")
+    if class_assignments(cid).first():
+        raise ValueError("Lớp còn môn học đang sử dụng. Hãy kiểm tra lại phân công.")
+    today = utcnow().date()
+    if mode == "restore":
+        if any(name.strip().casefold() == cls.name.strip().casefold() for name, in
+               db.session.query(SchoolClass.name).filter(SchoolClass.active.is_(True))):
+            raise ValueError("Đã có lớp đang hoạt động trùng tên. Hãy xử lý tên trùng trước khi khôi phục.")
+        for row in cls.enrollments:
+            if row.ended_on and row.ended_on <= today:
+                continue
+            for other in row.student.enrollments:
+                if other.school_class_id == cid or not other.school_class.active:
+                    continue
+                start = max(today, row.started_on, other.started_on)
+                if (not row.ended_on or row.ended_on > start) and (not other.ended_on or other.ended_on > start):
+                    raise ValueError(f"Chưa khôi phục được. SV {row.student.student_code} có lịch học trùng tại lớp {other.school_class.name}.")
+        cls.active = True
+        audit_edit(actor, "school_class", cid, "restore", "0", "1")
+        return "Đã khôi phục lớp, giữ nguyên lịch sử và không gán lại môn đã gỡ."
+    if mode == "purge":
+        if form.get("confirm_code", "").strip() != cls.code:
+            raise ValueError("Mã xác nhận không đúng. Dữ liệu vẫn được giữ nguyên.")
+        purge_class(cls, actor)
+        return "Đã xóa vĩnh viễn lớp và dữ liệu riêng của lớp."
+    size = class_size_at(cls, today)
+    for link in cls.course_links:
+        link.active = False
+    cls.active = False
+    audit_edit(actor, "school_class", cid, "archive", "active", str(size))
+    return "Đã ẩn lớp và giữ lại hồ sơ, lịch sử thống kê. Có thể khôi phục trong mục Lớp đã xóa."
 
 
 def can_correct_teaching_roster(user, school_class):
@@ -733,12 +812,12 @@ def can_seed_school_class(user, school_class):
 
 
 def can_manage_school_class(user: User, school_class: SchoolClass) -> bool:
-    return bool(user and (user.role == "admin" or school_class.homeroom_teacher_id == user.id))
+    return bool(user and school_class.active and (user.role == "admin" or school_class.homeroom_teacher_id == user.id))
 
 
 def active_enrollments_for_student(student: Student, on_date: date | None = None):
     on_date = on_date or utcnow().date()
-    return [e for e in student.enrollments if enrollment_active_on(e, on_date)]
+    return [e for e in student.enrollments if e.school_class.active and enrollment_active_on(e, on_date)]
 
 
 def resolve_student_class_for_qr(student_code: str, qr: QrCode, on_date: date | None = None):
@@ -852,6 +931,8 @@ def migrate_legacy_classes():
                 school_class = SchoolClass(code=code, name=name, active=bool(getattr(old, "active", True)))
                 db.session.add(school_class)
                 db.session.flush()
+            if not school_class.active:
+                continue
             link = CourseClass.query.filter_by(course_id=old.course_id, school_class_id=school_class.id).first()
             if not link:
                 db.session.add(CourseClass(course_id=old.course_id, school_class_id=school_class.id, active=bool(getattr(old, "active", True))))
@@ -2616,7 +2697,7 @@ def register_routes(app):
                     available_classes=SchoolClass.query.filter_by(active=True).order_by(SchoolClass.name).all(),
                     faculty_options=faculty_catalog_options(user),
                     department_options=department_catalog_options(user))
-            existing = db.session.get(SchoolClass, class_id) if homeroom and class_id else None
+            existing = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404() if homeroom and class_id else None
             if homeroom:
                 if (not existing and (not class_name or len(class_name) > 255)) or not declared_raw.isdigit() or not (1 <= int(declared_raw) <= 1000):
                     flash("Vui lòng chọn hoặc nhập tên lớp và sĩ số khai báo hợp lệ.", "warning")
@@ -3548,7 +3629,7 @@ def register_routes(app):
                             school_class, _ = create_or_find_school_class(new_class_name, user)
                             selected_ids.add(school_class.id)
                         valid_ids = {cl.id for cl in SchoolClass.query.filter(SchoolClass.active.is_(True),
-                                      SchoolClass.id.in_(selected_ids)).all()} if selected_ids else set()
+                                      SchoolClass.id.in_(selected_ids)).with_for_update(read=True).all()} if selected_ids else set()
                         for class_id in valid_ids:
                             link = CourseClass.query.filter_by(course_id=same_course.id, school_class_id=class_id).first()
                             if link:
@@ -3582,7 +3663,7 @@ def register_routes(app):
                     selected_ids = {int(x) for x in request.form.getlist("school_class_ids") if x.isdigit()}
                     if added_class_id:
                         selected_ids.add(added_class_id)
-                    allowed_ids = {cl.id for cl in SchoolClass.query.filter(SchoolClass.active.is_(True), SchoolClass.id.in_(selected_ids)).all()} if selected_ids else set()
+                    allowed_ids = {cl.id for cl in SchoolClass.query.filter(SchoolClass.active.is_(True), SchoolClass.id.in_(selected_ids)).with_for_update(read=True).all()} if selected_ids else set()
                     for class_id in allowed_ids:
                         db.session.add(CourseClass(course_id=course.id, school_class_id=class_id, added_by=user.id, active=True))
                     db.session.commit()
@@ -3902,7 +3983,7 @@ def register_routes(app):
         if not course.active or not course_owned_by_user(course, user):
             abort(403)
         selected_ids = {int(x) for x in request.form.getlist("school_class_ids") if str(x).isdigit()}
-        valid_ids = {c.id for c in SchoolClass.query.filter(SchoolClass.id.in_(selected_ids), SchoolClass.active.is_(True)).all()} if selected_ids else set()
+        valid_ids = {c.id for c in SchoolClass.query.filter(SchoolClass.id.in_(selected_ids), SchoolClass.active.is_(True)).with_for_update(read=True).all()} if selected_ids else set()
         existing = {link.school_class_id: link for link in CourseClass.query.filter_by(course_id=course.id).all()}
         for class_id in valid_ids:
             link = existing.get(class_id)
@@ -5173,6 +5254,9 @@ def register_routes(app):
         if session.get("participant_role") == "SV" and session.get("participant_qr_slug") != slug:
             return jsonify({"error": "Vui lòng xác nhận lại lớp và tên sinh viên cho mã QR này."}), 403
 
+        if session.get("participant_role") == "SV" and not SchoolClass.query.filter_by(
+                active=True, code=session.get("participant_class_code")).first():
+            return jsonify({"error": "Lớp không còn hoạt động."}), 403
         if qr.is_playlist:
             video_id = data.get("video_id")
             try:
@@ -5740,28 +5824,37 @@ def register_routes(app):
                                status_labels=STUDENT_STATUS_LABELS, today=utcnow().date(),
                                own_classes=True, teaching_only=True)
 
-    @app.post("/classes/<int:class_id>/delete-unused")
+    @app.post("/classes/<int:class_id>/lifecycle")
     @login_required
-    def delete_unused_class(class_id):
-        user = current_user()
-        if user.role != "admin":
+    def manage_class_state(class_id):
+        actor = current_user()
+        if actor.role != "admin":
             abort(403)
-        deleted, detail = delete_unused_school_class(class_id, user)
-        db.session.commit()
-        flash(f"Đã xóa hẳn lớp “{detail}”." if deleted else detail,
-              "success" if deleted else "warning")
+        if request.form.get("mode") not in ("archive", "restore", "purge"):
+            abort(400)
+        try:
+            message = change_class_state(actor, class_id, request.form)
+            db.session.commit()
+            flash(message, "success")
+        except ValueError as exc:
+            db.session.rollback()
+            flash(str(exc), "warning")
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception("Class lifecycle transaction failed")
+            flash("Không thể lưu thay đổi. Dữ liệu được giữ nguyên.", "danger")
         return redirect(url_for("classes_page"))
 
     @app.post("/teaching-classes/<int:class_id>/remove")
     @login_required
     def remove_my_teaching_class(class_id):
-        """Detach own teaching links; permanently remove only unused empty classes."""
+        """Detach teaching links only."""
         user = current_user()
         if db.engine.dialect.name == "postgresql":
             db.session.execute(text("LOCK TABLE school_classes, course_classes, class_enrollments, "
                                     "homeroom_changes, course_class_transfers, participants, scan_logs, "
                                     "watch_sessions, error_logs, functional_test_runs IN SHARE ROW EXCLUSIVE MODE"))
-        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        cls = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         links = (CourseClass.query.join(Course, Course.id == CourseClass.course_id)
                  .filter(CourseClass.school_class_id == cls.id,
                          CourseClass.active.is_(True), Course.active.is_(True),
@@ -5774,14 +5867,8 @@ def register_routes(app):
         for link in links:
             audit_edit(user, "course_class", link.id, "active", "True", "False")
             link.active = False
-        name = cls.name
-        db.session.flush()
-        deleted, detail = delete_unused_school_class(class_id, user)
         db.session.commit()
-        if deleted:
-            flash(f"Đã xóa hẳn lớp “{name}” vì không còn liên kết hoặc dữ liệu lịch sử.", "success")
-        else:
-            flash(f"Đã bỏ lớp “{name}” khỏi {len(links)} môn học/mô đun. Giữ danh mục lớp: {detail}", "success")
+        flash(f"Đã gỡ lớp khỏi {len(links)} môn học/mô đun. Lớp và dữ liệu vẫn được giữ lại.", "success")
         return redirect(url_for("teaching_classes_page"))
 
     @app.get("/my-classes")
@@ -5817,17 +5904,19 @@ def register_routes(app):
         class_rows = []
 
         if user.role == "admin":
-            # Quản trị viên chỉ quản lý danh mục lớp và phân công GVCN.
-            # Không tải/hiển thị chi tiết danh sách sinh viên như giao diện GVCN.
-            classes = SchoolClass.query.order_by(SchoolClass.name).all()
-            for school_class in classes:
-                class_rows.append({
-                    "class": school_class,
-                    # Sĩ số hiện tại chỉ tính SV đang có quan hệ lớp còn hiệu lực,
-                    # tương ứng trạng thái Đang học tại ngày hiện tại.
-                    "current_size": class_size_at(school_class, today),
-                    "can_delete_unused": unused_school_class_reason(school_class) is None,
-                })
+            assignments = {}
+            for cid, subject, name, email in class_assignments():
+                assignments.setdefault(cid, []).append((subject, name or email or "Chưa giao"))
+            archives = {}
+            for entry, author in (db.session.query(EditHistory, User)
+                    .outerjoin(User, User.id == EditHistory.changed_by)
+                    .filter(EditHistory.entity_kind == "school_class", EditHistory.field == "archive")
+                    .order_by(EditHistory.id)):
+                archives[entry.entity_id] = (entry.changed_at.strftime("%d/%m/%Y"),
+                                              (author.name or author.email) if author else "—", entry.new_value)
+            for cls in SchoolClass.query.order_by(SchoolClass.name).all():
+                class_rows.append(dict({"class": cls}, current_size=class_size_at(cls, today),
+                                       subjects=assignments.get(cls.id, []), archived=archives.get(cls.id)))
             lecturers = User.query.order_by(User.name, User.email).all()
         else:
             classes = SchoolClass.query.filter_by(homeroom_teacher_id=user.id, active=True).order_by(SchoolClass.name).all()
@@ -5865,7 +5954,7 @@ def register_routes(app):
     @login_required
     def rename_school_class(class_id):
         user = current_user()
-        school_class = db.session.get(SchoolClass, class_id) or abort(404)
+        school_class = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         if not can_manage_school_class(user, school_class):
             abort(403)
         new_name = re.sub(r"\s+", " ", (request.form.get("class_name") or "").strip())
@@ -5913,7 +6002,7 @@ def register_routes(app):
         if user.role != "admin":
             flash("Bạn không có quyền thực hiện thao tác này.", "warning")
             return redirect(url_for("index"))
-        school_class = db.session.get(SchoolClass, class_id) or abort(404)
+        school_class = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         teacher_id = request.form.get("homeroom_teacher_id", type=int)
         teacher = db.session.get(User, teacher_id) if teacher_id else None
         if teacher and teacher.role not in {"lecturer", "admin"}:
@@ -6066,7 +6155,7 @@ def register_routes(app):
                 blockers.append(f"{code}: đã có lịch sử sử dụng.")
         for code in added:
             st = Student.query.filter_by(student_code=code).first()
-            if st and any(e.ended_on is None or e.ended_on > utcnow().date() for e in st.enrollments):
+            if st and any(e.school_class.active and (e.ended_on is None or e.ended_on > utcnow().date()) for e in st.enrollments):
                 blockers.append(f"{code}: đã có liên kết lớp hiện tại hoặc tương lai.")
             elif st and st.full_name != desired[code]:
                 blockers.append(f"{code}: họ tên khác hồ sơ đã có.")
@@ -6092,7 +6181,7 @@ def register_routes(app):
     @app.get("/classes/<int:class_id>/roster.xlsx")
     @login_required
     def export_class_roster(class_id):
-        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        cls = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         if not roster_access(cls, current_user()):
             abort(403)
         from openpyxl import Workbook
@@ -6116,7 +6205,7 @@ def register_routes(app):
     @login_required
     def replace_class_roster(class_id):
         user = current_user()
-        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        cls = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         if not can_correct_teaching_roster(user, cls):
             abort(403)
         # Preview and commit both parse the actual uploaded file; no student data
@@ -6136,7 +6225,7 @@ def register_routes(app):
             if token:
                 roster_lock()
                 db.session.expire_all()
-                cls = db.session.get(SchoolClass, class_id) or abort(404)
+                cls = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
                 if not can_correct_teaching_roster(user, cls):
                     abort(403)
             current, added, removed, renamed, blockers = roster_plan(cls, desired)
@@ -6177,7 +6266,7 @@ def register_routes(app):
     @login_required
     def upload_class_students(class_id):
         user = current_user()
-        school_class = db.session.get(SchoolClass, class_id) or abort(404)
+        school_class = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         if not can_seed_school_class(user, school_class):
             flash("Chỉ GVCN được cập nhật danh sách đã có. GV dạy lớp chỉ được nhập danh sách ban đầu nếu lớp chưa có SV.", "warning")
             return redirect(url_for("my_classes_page") if SchoolClass.query.filter_by(homeroom_teacher_id=user.id).first() else url_for("teaching_classes_page"))
@@ -6216,7 +6305,7 @@ def register_routes(app):
     @login_required
     def add_class_student(class_id):
         user = current_user()
-        school_class = db.session.get(SchoolClass, class_id) or abort(404)
+        school_class = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         if not can_seed_school_class(user, school_class):
             flash("Chỉ GVCN được cập nhật danh sách đã có. GV dạy lớp chỉ được nhập danh sách ban đầu nếu lớp chưa có SV.", "warning")
             return redirect(url_for("my_classes_page") if SchoolClass.query.filter_by(homeroom_teacher_id=user.id).first() else url_for("teaching_classes_page"))
@@ -6246,7 +6335,7 @@ def register_routes(app):
             db.session.execute(text("LOCK TABLE school_classes, course_classes, class_enrollments, "
                                     "students, participants, scan_logs, watch_sessions, functional_test_runs, "
                                     "error_logs IN SHARE ROW EXCLUSIVE MODE"))
-        cls = db.session.get(SchoolClass, class_id) or abort(404)
+        cls = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         if not can_correct_teaching_roster(user, cls):
             abort(403)
         student = db.session.get(Student, student_id) or abort(404)
@@ -6293,7 +6382,7 @@ def register_routes(app):
     @login_required
     def edit_student_name(class_id, student_id):
         user = current_user()
-        school_class = db.session.get(SchoolClass, class_id) or abort(404)
+        school_class = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         student = db.session.get(Student, student_id) or abort(404)
         if school_class.homeroom_teacher_id != user.id:
             abort(403)
@@ -6313,7 +6402,7 @@ def register_routes(app):
     @login_required
     def change_student_status(class_id, student_id):
         user = current_user()
-        school_class = db.session.get(SchoolClass, class_id) or abort(404)
+        school_class = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         student = db.session.get(Student, student_id) or abort(404)
         if not can_manage_school_class(user, school_class):
             flash("Bạn chỉ được cập nhật sinh viên của lớp mình chủ nhiệm.", "warning")
@@ -6360,7 +6449,7 @@ def register_routes(app):
         Với biến động thật của sĩ số phải dùng chức năng Thay đổi trạng thái để giữ lịch sử theo thời gian.
         """
         user = current_user()
-        school_class = db.session.get(SchoolClass, class_id) or abort(404)
+        school_class = SchoolClass.query.filter_by(id=class_id, active=True).first_or_404()
         student = db.session.get(Student, student_id) or abort(404)
 
         # Chỉ GVCN của chính lớp được xóa SV khỏi danh sách. Quản trị viên không thao tác
