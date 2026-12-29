@@ -17,8 +17,36 @@
 </div>
 
 {% if me.role == 'admin' and not own_classes %}
-<div class="alert alert-info">Lớp được tạo tự động khi giảng viên khai báo chủ nhiệm lớp trong lần đăng nhập đầu tiên. Quản trị viên theo dõi danh mục lớp và có thể điều chỉnh GVCN khi cần chuyển giao.</div>
-
+{% set archived = request.args.get('view') == 'archived' %}
+{% set live = class_rows|selectattr('class.active')|list %}
+{% set hidden = class_rows|rejectattr('class.active')|list %}
+<div class="d-flex flex-wrap gap-2 mb-3">
+  <a class="btn btn-sm {{ 'btn-outline-secondary' if archived else 'btn-primary' }}" href="{{ url_for('classes_page') }}">Lớp đang sử dụng ({{ live|length }})</a>
+  <a class="btn btn-sm {{ 'btn-primary' if archived else 'btn-outline-secondary' }}" href="{{ url_for('classes_page',view='archived') }}">Lớp đã xóa ({{ hidden|length }})</a>
+</div>
+{% macro identity(cls) %}
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="code" value="{{ cls.code }}">
+  <input type="hidden" name="name" value="{{ cls.name }}">
+{% endmacro %}
+{% if archived %}
+<p>Chỉ lớp đã xóa mềm mới có thể khôi phục. Các môn đã gỡ sẽ không tự động được gán lại.</p>
+<div class="table-responsive"><table class="table table-hover align-middle">
+<thead><tr><th>Mã lớp</th><th>Tên lớp</th><th>Sĩ số khi xóa</th><th>Ngày xóa</th><th>Người xóa</th><th>Thao tác</th></tr></thead>
+<tbody>{% for item in hidden %}{% set cls=item.class %}
+<tr><td>{{ cls.code }}</td><td>{{ cls.name }}</td><td>{{ item.archived[2] if item.archived else '—' }}</td>
+<td>{{ item.archived[0] if item.archived else '—' }}</td><td>{{ item.archived[1] if item.archived else '—' }}</td>
+<td><form method="post" action="{{ url_for('manage_class_state',class_id=cls.id) }}" onsubmit="return confirm('Khôi phục lớp ' + this.elements.code.value + '?')">
+{{ identity(cls) }}<button name="mode" value="restore" class="btn btn-sm btn-outline-success">Khôi phục</button></form></td></tr>
+{% else %}<tr><td colspan="6" class="text-center">Chưa có lớp đã xóa mềm.</td></tr>{% endfor %}</tbody></table></div>
+{% else %}
+<div class="row g-2 mb-3">
+<div class="col-md-6"><input id="classSearch" type="search" class="form-control" aria-label="Tìm lớp" placeholder="Tìm theo mã hoặc tên lớp"></div>
+<div class="col-md-6"><select id="classFilter" class="form-select" aria-label="Lọc lớp">
+<option value="">Tất cả lớp đang hoạt động</option><option value="used">Đang được sử dụng giảng dạy</option>
+<option value="unused">Chưa được sử dụng giảng dạy</option><option value="empty">Chưa có sinh viên đang học</option>
+<option value="unassigned">Chưa có GVCN</option></select></div></div>
+<p class="small text-muted">Nhấn vào số MH/MĐ để xem phân công. Chỉ có thể xóa lớp khi không còn môn nào đang sử dụng.</p>
 <div class="card shadow-sm">
   <div class="card-header fw-bold">Danh sách lớp đã tạo</div>
   <div class="card-body p-0">
@@ -31,13 +59,13 @@
             <th>Giảng viên chủ nhiệm</th>
             <th>Địa chỉ email</th>
             <th class="text-center">Sĩ số đang học</th>
-            <th style="min-width:280px">Hiệu chỉnh GVCN</th>
+            <th>MH/MĐ đang dạy</th><th style="min-width:280px">Hiệu chỉnh GVCN</th><th>Thao tác</th>
           </tr>
         </thead>
         <tbody>
-          {% for item in class_rows %}
+          {% for item in live %}
           {% set cls = item.class %}
-          <tr>
+          <tr data-class-key="{{ cls.code }} {{ cls.name }}" data-tags="{{ 'used' if item.subjects else 'unused' }} {{ 'empty' if not item.current_size }} {{ 'unassigned' if not cls.homeroom_teacher_id }}">
             <td><strong>{{ cls.code }}</strong></td>
             <td>{{ cls.name }}<details class="small"><summary>Chỉnh sửa tên lớp</summary>
               <form method="post" action="{{ url_for('rename_school_class',class_id=cls.id) }}" class="d-flex gap-1 mt-1">
@@ -46,6 +74,9 @@
             <td>{% if cls.homeroom_teacher %}{{ cls.homeroom_teacher.name or cls.homeroom_teacher.email }}{% else %}<span class="text-muted">Chưa giao</span>{% endif %}</td>
             <td>{% if cls.homeroom_teacher %}{{ cls.homeroom_teacher.email }}{% else %}—{% endif %}</td>
             <td class="text-center"><span class="badge text-bg-primary">{{ item.current_size }}</span></td>
+            <td>{% if item.subjects %}<details><summary class="text-success fw-bold">{{ item.subjects|length }}</summary>
+            {% for subject,teacher in item.subjects %}<div class="small py-1 border-bottom"><strong>{{ subject }}</strong><br>{{ teacher }}</div>{% endfor %}</details>
+            {% else %}<span class="badge text-bg-secondary">0</span>{% endif %}</td>
             <td>
               <form method="post" action="{{ url_for('assign_homeroom_teacher', class_id=cls.id) }}" class="d-flex gap-2">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -56,23 +87,62 @@
                 <input type="date" class="form-control form-control-sm" name="effective_date" value="{{ today.isoformat() }}" title="Ngày chuyển giao">
                 <button class="btn btn-outline-primary btn-sm text-nowrap">Lưu</button>
               </form>
-              {% if item.can_delete_unused %}
-              <form method="post" action="{{ url_for('delete_unused_class', class_id=cls.id) }}" class="mt-2" onsubmit="return confirm(this.dataset.confirmMessage);" data-confirm-message="Xóa vĩnh viễn lớp {{ cls.name }} khỏi hệ thống?">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <button type="submit" class="btn btn-outline-danger btn-sm">Xóa hẳn lớp</button>
-              </form>
-              {% endif %}
+            </td>
+            <td>
+            {% if item.subjects %}
+              <button class="btn btn-sm btn-outline-secondary" disabled title="Lớp đang được sử dụng">Xóa</button>
+            {% else %}
+              <button type="button" class="btn btn-sm btn-outline-danger" onclick="document.getElementById('remove-{{ cls.id }}').showModal()">Xóa</button>
+              <dialog id="remove-{{ cls.id }}" class="border-0 rounded shadow p-4" style="width:min(520px,94vw)" aria-labelledby="title-{{ cls.id }}" onclose="this.querySelector('form').reset(); this.querySelector('details').open=false">
+                <h5 id="title-{{ cls.id }}">Xóa lớp {{ cls.name }} ({{ cls.code }})</h5>
+                <p>{{ item.current_size }} sinh viên đang học · 0 MH/MĐ đang dạy</p>
+                <p class="fw-bold">Bạn có muốn xóa hết thông tin đã lưu của lớp này không?</p>
+                <form method="post" action="{{ url_for('manage_class_state',class_id=cls.id) }}" onsubmit="return event.submitter && event.submitter.value === 'purge' && confirm('Xóa vĩnh viễn lớp ' + this.elements.code.value + ' và toàn bộ dữ liệu riêng của lớp? Không thể khôi phục trong ứng dụng.')">
+                  {{ identity(cls) }}
+                  <input type="submit" disabled hidden>
+                  <details class="mb-3"><summary class="text-danger fw-bold">Có, xóa vĩnh viễn tất cả dữ liệu của lớp</summary>
+                    <div class="alert alert-danger mt-2">Mất danh sách lớp, lịch sử phân công, lượt quét, lượt xem và dữ liệu liên quan. Hồ sơ sinh viên dùng chung và học liệu được giữ lại. Không thể khôi phục trong ứng dụng.</div>
+                    <label class="d-block">Nhập mã <strong>{{ cls.code }}</strong> để xác nhận
+                    <input name="confirm_code" autocomplete="off" class="form-control my-2" required></label>
+                    <button type="submit" name="mode" value="purge" class="btn btn-danger">Xóa vĩnh viễn</button>
+                  </details>
+                </form>
+                <form method="post" action="{{ url_for('manage_class_state',class_id=cls.id) }}">
+                  {{ identity(cls) }}
+                  <p class="small mb-2">Xóa mềm sẽ ẩn lớp, giữ hồ sơ và lịch sử thống kê. Bạn có thể khôi phục lớp sau này.</p>
+                  <div class="d-flex flex-wrap gap-2">
+                  <button type="submit" name="mode" value="archive" class="btn btn-primary">Không, chỉ ẩn lớp và giữ dữ liệu</button>
+                  <button type="button" class="btn btn-light" autofocus onclick="this.closest('dialog').close()">Hủy</button></div>
+                </form>
+              </dialog>
+            {% endif %}
             </td>
           </tr>
-          {% else %}
-          <tr><td colspan="6" class="text-center text-muted py-4">Chưa có lớp nào được tạo.</td></tr>
           {% endfor %}
+          <tr id="noMatches" {{ 'hidden' if live }}><td colspan="8" class="text-center py-4">Không có lớp phù hợp.</td></tr>
         </tbody>
       </table>
     </div>
   </div>
 </div>
-
+<script>
+(() => {
+  const search = document.getElementById('classSearch'), filter = document.getElementById('classFilter');
+  function update() {
+    let count = 0;
+    document.querySelectorAll('tr[data-class-key]').forEach(row => {
+      row.hidden = !row.dataset.classKey.toLocaleLowerCase('vi').includes(search.value.trim().toLocaleLowerCase('vi')) ||
+        (!!filter.value && !row.dataset.tags.split(' ').includes(filter.value));
+      if (!row.hidden) count++;
+    });
+    document.getElementById('noMatches').hidden = count > 0;
+  }
+  search.addEventListener('input',update);
+  filter.addEventListener('change',update);
+  update();
+})();
+</script>
+{% endif %}
 {% else %}
   {% if teaching_only %}
   <div class="card shadow-sm mb-4">
@@ -163,9 +233,9 @@
             </td>
             <td>
               {% if item.can_remove %}
-              <form method="post" action="{{ url_for('remove_my_teaching_class', class_id=cls.id) }}" data-confirm-message="Bỏ lớp {{ cls.name }} khỏi tất cả môn học do bạn quản lý? Lớp trống không còn giảng viên hoặc dữ liệu lịch sử sẽ bị xóa hẳn. Lớp dùng chung, sinh viên, mã QR và lịch sử được bảo toàn." onsubmit="return confirm(this.dataset.confirmMessage);">
+              <form method="post" action="{{ url_for('remove_my_teaching_class', class_id=cls.id) }}" data-confirm-message="Bỏ lớp {{ cls.name }} khỏi tất cả môn học do bạn quản lý? Lớp dùng chung, sinh viên, mã QR và lịch sử được bảo toàn." onsubmit="return confirm(this.dataset.confirmMessage);">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-                <button type="submit" class="btn btn-outline-danger btn-sm text-nowrap">Xóa lớp</button>
+                <button type="submit" class="btn btn-outline-danger btn-sm text-nowrap">Gỡ lớp</button>
               </form>
               {% else %}
               <span class="small text-muted">Lớp được phân công; liên hệ quản trị viên để điều chỉnh.</span>
