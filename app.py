@@ -2842,6 +2842,8 @@ def register_routes(app):
         saving = request.method == "POST"
         query = User.query.filter_by(id=target_id, profile_completed=True)
         if saving:
+            if db.engine.dialect.name == "postgresql":
+                db.session.execute(text("SELECT pg_advisory_xact_lock(48191272)"))
             query = query.with_for_update().populate_existing()
         person = query.first_or_404()
         course_query = Course.query.filter_by(owner_id=target_id, active=True).order_by(Course.id)
@@ -2869,13 +2871,19 @@ def register_routes(app):
                 if own and not 2 <= len(name) <= 255:
                     raise ValueError("Họ và tên cần có từ 2 đến 255 ký tự.")
                 def canonical(key, values, previous):
-                    value = normalized_catalog_name(request.form.get(key))
-                    if not value and not previous:
+                    adding = request.form.get(key) == "__new__"
+                    raw = request.form.get("new_" + key if adding else key)
+                    value = unicodedata.normalize("NFC", normalized_catalog_name(raw))
+                    if not value and not previous and not adding:
                         return ""
+                    if not value or len(value) > 255 or value == "__new__":
+                        raise ValueError("Tên khoa hoặc bộ môn cần có từ 1 đến 255 ký tự hợp lệ.")
                     for choice in values:
-                        if value.casefold() == choice.casefold():
+                        if value.casefold() == unicodedata.normalize("NFC", choice).casefold():
                             return choice
-                    raise ValueError("Vui lòng chọn khoa và bộ môn có trong danh mục chung.")
+                    if adding:
+                        return value
+                    raise ValueError("Tên đã chọn không còn trong danh mục. Vui lòng chọn lại hoặc nhập mới.")
                 f = canonical("faculty_name", faculties, faculty)
                 d = canonical("department_name", departments, department)
                 scope = request.form.get("scope")
