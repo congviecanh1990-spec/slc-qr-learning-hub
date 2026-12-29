@@ -2830,6 +2830,110 @@ def register_routes(app):
                 f"Chưa thực hiện được bước này. Nguyên nhân có thể: {friendly}. "
                 "Dữ liệu đã lưu vẫn được giữ; có thể tiếp tục trong mục Kênh YouTube."}), 503
 
+    @app.route("/profile/edit", methods=["GET", "POST"])
+    @app.route("/admin/lecturers/<int:lecturer_id>/profile", methods=["GET", "POST"])
+    @login_required
+    def edit_profile(lecturer_id=None):
+        actor = current_user()
+        if lecturer_id is not None and actor.role != "admin":
+            abort(403)
+        target_id = actor.id if lecturer_id is None else lecturer_id
+        own = target_id == actor.id
+        saving = request.method == "POST"
+        query = User.query.filter_by(id=target_id, profile_completed=True)
+        if saving:
+            query = query.with_for_update().populate_existing()
+        person = query.first_or_404()
+        course_query = Course.query.filter_by(owner_id=target_id, active=True).order_by(Course.id)
+        if saving:
+            course_query = course_query.with_for_update()
+        courses = course_query.all()
+        faculty = normalized_catalog_name(person.faculty_name)
+        department = normalized_catalog_name(person.department_name)
+        catalog = catalog_admin_statistics()
+        faculties = [row["value"] for row in catalog["faculty_name"]]
+        departments = {row["value"]: list(row["faculties"]) for row in catalog["department_name"]}
+        for f, d in db.session.query(User.faculty_name, User.department_name):
+            f, d = normalized_catalog_name(f), normalized_catalog_name(d)
+            if d in departments and f and f not in departments[d]:
+                departments[d].append(f)
+        from itsdangerous import URLSafeSerializer
+        signer = URLSafeSerializer(current_app.secret_key, salt="profile-edit-v1")
+        snapshot = signer.dumps([actor.id, target_id, person.name, faculty, department,
+                                  [[c.id, c.name, c.faculty_name, c.unit_name, c.department_name] for c in courses]])
+        if saving:
+            try:
+                if request.form.get("snapshot") != snapshot:
+                    raise ValueError("Thông tin đã thay đổi. Hãy kiểm tra lại trước khi lưu.")
+                name = normalized_catalog_name(request.form.get("full_name")) if own else person.name
+                if own and not 2 <= len(name) <= 255:
+                    raise ValueError("Họ và tên cần có từ 2 đến 255 ký tự.")
+                def canonical(key, values, previous):
+                    value = normalized_catalog_name(request.form.get(key))
+                    if not value and not previous:
+                        return ""
+                    for choice in values:
+                        if value.casefold() == choice.casefold():
+                            return choice
+                    raise ValueError("Vui lòng chọn khoa và bộ môn có trong danh mục chung.")
+                f = canonical("faculty_name", faculties, faculty)
+                d = canonical("department_name", departments, department)
+                scope = request.form.get("scope")
+                ids = {str(c.id) for c in courses}
+                chosen = set(request.form.getlist("course_ids"))
+                if scope not in {"profile", "all", "selected"}:
+                    raise ValueError("Vui lòng chọn phạm vi cập nhật.")
+                if scope == "selected" and (not chosen or not chosen <= ids):
+                    raise ValueError("Hãy chọn ít nhất một môn đang được giảng viên này quản lý.")
+                if scope != "profile" and not (f and d):
+                    raise ValueError("Cần chọn đủ khoa và bộ môn trước khi đồng bộ.")
+                for field, value in (("name", name), ("faculty_name", f), ("department_name", d)):
+                    before = getattr(person, field)
+                    if (before or "") != value:
+                        audit_edit(actor, "user", person.id, field, before, value)
+                        setattr(person, field, value)
+                count = 0
+                for course in courses:
+                    if scope == "profile" or (scope == "selected" and str(course.id) not in chosen):
+                        continue
+                    if (course.faculty_name, course.department_name, course.unit_name) == (f, d, f):
+                        continue
+                    for field, value in (("faculty_name", f), ("department_name", d), ("unit_name", f)):
+                        audit_edit(actor, "course", course.id, field, getattr(course, field), value)
+                        setattr(course, field, value)
+                    count += 1
+                db.session.commit()
+                flash(f"Đã lưu hồ sơ. Đã cập nhật {count} môn học/mô đun.", "success")
+            except ValueError as exc:
+                db.session.rollback()
+                flash(str(exc), "warning")
+            except Exception:
+                db.session.rollback()
+                current_app.logger.exception("Profile update failed")
+                flash("Không thể lưu hồ sơ. Các thay đổi đã được hoàn tác.", "danger")
+            return redirect(url_for("edit_profile", lecturer_id=lecturer_id))
+        history = []
+        if actor.role == "admin":
+            records = (db.session.query(EditHistory, User, Course)
+                       .outerjoin(User, EditHistory.changed_by == User.id)
+                       .outerjoin(Course, and_(EditHistory.entity_kind == "course", Course.id == EditHistory.entity_id))
+                       .filter(or_(and_(EditHistory.entity_kind == "user", EditHistory.entity_id == person.id,
+                                        EditHistory.field.in_(["name", "faculty_name", "department_name"])),
+                                   and_(Course.owner_id == person.id,
+                                        EditHistory.field.in_(["faculty_name", "department_name"]))))
+                       .order_by(EditHistory.id.desc()).limit(50).all())
+            for entry, editor, course in records:
+                when = entry.changed_at
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                history.append((when.astimezone(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M"),
+                                (editor.name or editor.email) if editor else "—",
+                                course.name if course else "Hồ sơ", entry))
+        homerooms = SchoolClass.query.filter_by(active=True, homeroom_teacher_id=target_id).order_by(SchoolClass.name).all()
+        return render_template("edit_profile.html", person=person, own=own, courses=courses,
+                               faculties=faculties, departments=departments, faculty=faculty, department=department,
+                               homerooms=homerooms, snapshot=snapshot, history=history)
+
     @app.post("/profile/display-name")
     @login_required
     def update_display_name():
@@ -2838,6 +2942,7 @@ def register_routes(app):
         if len(display_name) < 2:
             flash("Vui lòng nhập họ và tên đầy đủ để hiển thị trên hệ thống.", "warning")
             return redirect(url_for("index"))
+        audit_edit(user, "user", user.id, "name", user.name, display_name[:255])
         user.name = display_name[:255]
         db.session.commit()
         flash("Đã cập nhật họ tên hiển thị.", "success")
