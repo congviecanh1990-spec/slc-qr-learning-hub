@@ -20,7 +20,7 @@
   <strong>Cách sử dụng:</strong> Để sửa tên nhập sai, điền tên đúng và bấm <strong>Lưu tên chuẩn</strong>.
   Để loại bỏ tên trùng (ví dụ “KTCN”), điền tên khoa/bộ môn muốn giữ (ví dụ “Kỹ thuật công nghệ”).
   Hệ thống sẽ chuyển mọi hồ sơ giảng viên và môn học đang tham chiếu sang tên chuẩn rồi loại tên cũ khỏi danh sách.
-  Không xóa giảng viên, môn học, mã QR hoặc lịch sử thống kê.
+  Nút <strong>Xóa</strong> chỉ gỡ tên khỏi hồ sơ và môn học liên quan, kể cả môn đã ẩn. Giảng viên, môn học, mã QR và lịch sử vẫn được giữ lại.
 </div>
 {% macro catalog_table(rows, field, heading, target_list) %}
 <section class="card shadow-sm mb-4" id="{{ field }}">
@@ -37,7 +37,22 @@
         {% for row in rows %}
         <tr>
           <td>{{ loop.index }}</td>
-          <td><strong>{{ row.value }}</strong></td>
+          <td>
+            <div class="d-flex align-items-center gap-2">
+              <strong>{{ row.value }}</strong>
+              {% set kind = 'khoa' if field == 'faculty_name' else 'bộ môn' %}
+              <form method="post" action="{{ url_for('delete_shared_catalog') }}" class="catalog-delete-form"
+                    data-confirm="Xóa tên {{ kind }} “{{ row.value }}”? Trường {{ kind }} sẽ để trống trên {{ row.users_count }} hồ sơ giảng viên và {{ row.courses_count }} môn học/mô đun, kể cả môn đã ẩn. Giữ nguyên các hồ sơ, môn học, mã QR và lịch sử.">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <input type="hidden" name="field" value="{{ field }}">
+                <input type="hidden" name="old_value" value="{{ row.value }}">
+                <input type="hidden" name="users" value="{{ row.users_count }}">
+                <input type="hidden" name="courses" value="{{ row.courses_count }}">
+                <input type="hidden" name="confirmed" value="">
+                <button class="btn btn-outline-danger btn-sm text-nowrap" type="submit" aria-label="Xóa tên {{ kind }} {{ row.value }}">Xóa</button>
+              </form>
+            </div>
+          </td>
           <td class="text-center">{{ row.users_count }}</td>
           <td class="text-center">{{ row.courses_count }}</td>
           {% if field == 'department_name' %}<td class="small">{{ row.faculties|join(', ') if row.faculties else '—' }}</td>{% endif %}
@@ -66,6 +81,16 @@
 {% endblock %}
 {% block scripts %}
 <script>
+document.querySelectorAll('.catalog-delete-form').forEach(form => {
+  form.addEventListener('submit', event => {
+    form.elements.confirmed.value = '';
+    if (!window.confirm(form.dataset.confirm)) {
+      event.preventDefault();
+      return;
+    }
+    form.elements.confirmed.value = 'yes';
+  });
+});
 document.querySelectorAll('.catalog-merge-form').forEach(form => {
   form.addEventListener('submit', event => {
     const oldName = form.dataset.oldName || '';
