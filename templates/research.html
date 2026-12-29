@@ -74,7 +74,10 @@
       </table>
     </div>
     <h5 class="mb-2" id="cap-do-chi-tiet">C. Nhật ký đối chứng theo giảng viên và học phần</h5>
-    <div id="manual-save-status" class="small text-muted" role="status" aria-live="polite"></div>
+    <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+      <span id="manual-save-status" class="small text-muted" role="status" aria-live="polite">Tự lưu sau khi ngừng nhập hoặc rời ô.</span>
+      <button type="button" id="retry-manual" class="btn btn-sm btn-outline-danger" hidden>Thử lưu lại</button>
+    </div>
     <div class="table-responsive">
       <table class="table table-bordered table-sm align-middle">
         <thead class="table-light text-center">
@@ -136,7 +139,7 @@
 (() => {
   const cells = [...document.querySelectorAll('.manual-pair-cell')];
   const status = document.getElementById('manual-save-status');
-  const csrf = {{ csrf_token()|tojson }};
+  let csrf = {{ csrf_token()|tojson }};
   let queue = Promise.resolve(), pending = 0;
   const dirty = new Set();
   const saved = new WeakMap();
@@ -162,49 +165,84 @@
       row.cells[3].replaceChildren(badge);
     });
   }
+  const retry = document.getElementById('retry-manual');
+  const timers = new WeakMap(), failures = new Map();
+  function report() {
+    retry.hidden = !failures.size;
+    status.className = failures.size ? 'small text-danger' : 'small text-muted';
+    status.textContent = failures.size ? failures.size + ' ô chưa lưu. ' + failures.values().next().value
+      : pending ? 'Đang lưu…' : dirty.size ? 'Chờ lưu…' : 'Đã lưu';
+  }
+  async function send(cell, value, allowRefresh = true) {
+    const data = new FormData();
+    data.set('csrf_token', csrf);
+    data.set('actor_id', {{ me.id|tojson }});
+    data.set('form_type','manual_pair_cell');
+    data.set('row_key',cell.dataset.rowKey);
+    data.set('field',cell.name);
+    data.set('value',value);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    try {
+      const res = await fetch({{ url_for('research_page')|tojson }}, {
+        method:'POST', body:data, credentials:'same-origin', redirect:'manual',
+        headers:{Accept:'application/json'}, signal:controller.signal
+      });
+      if (res.type === 'opaqueredirect' || res.status === 401)
+        throw new Error('Hãy đăng nhập lại đúng tài khoản ở tab khác rồi thử lưu lại.');
+      if (!(res.headers.get('content-type') || '').includes('application/json'))
+        throw new Error('Máy chủ trả về trang HTML (HTTP ' + res.status + '). Giữ nguyên trang và thử lưu lại.');
+      const body = await res.json();
+      if (allowRefresh && res.status === 400 && body.refresh_csrf) {
+        csrf = body.refresh_csrf;
+        document.querySelectorAll('input[name="csrf_token"]').forEach(el => el.value = csrf);
+        return send(cell, value, false);
+      }
+      if (!res.ok || body.ok !== true) throw new Error(body.message || 'Không lưu được số liệu.');
+      return body;
+    } finally { clearTimeout(timeout); }
+  }
   function save(cell) {
+    clearTimeout(timers.get(cell));
     const value = cell.value;
-    if (inflight.has(cell) && inflight.get(cell) === value) return;
-    if (!inflight.has(cell) && saved.get(cell) === value && cell.validity.valid) {
-      dirty.delete(cell); cell.classList.remove('is-invalid'); cell.removeAttribute('title'); return;
-    }
     if (!cell.checkValidity()) {
       dirty.add(cell); cell.classList.add('is-invalid');
-      status.textContent = 'Giá trị không hợp lệ. Vui lòng kiểm tra ô được đánh dấu.';
-      return;
+      failures.set(cell,cell.validationMessage); report(); return;
     }
-    dirty.add(cell); inflight.set(cell, value); pending++;
-    status.textContent = 'Đang lưu…';
+    if (inflight.has(cell) && inflight.get(cell) === value) return;
+    if (!inflight.has(cell) && !failures.has(cell) && saved.get(cell) === value) {
+      dirty.delete(cell); cell.classList.remove('is-invalid'); cell.removeAttribute('title'); report(); return;
+    }
+    dirty.add(cell); inflight.set(cell,value); pending++; report();
     queue = queue.then(async () => {
       try {
-        const data = new FormData();
-        data.append('csrf_token', csrf);
-        data.append('form_type','manual_pair_cell');
-        data.append('row_key',cell.dataset.rowKey);
-        data.append('field',cell.name);
-        data.append('value',value);
-        const res = await fetch({{ url_for('research_page')|tojson }}, {method:'POST',body:data,credentials:'same-origin'});
-        const body = await res.json();
-        if (!res.ok || !body.ok) throw new Error(body.message || 'Không lưu được số liệu.');
+        if (cell.value !== value || !cell.validity.valid) return;
+        const body = await send(cell,value);
         saved.set(cell,value);
-        if (cell.value === value) {
+        failures.delete(cell);
+        if (cell.value === value && cell.validity.valid) {
           dirty.delete(cell); cell.classList.remove('is-invalid'); cell.removeAttribute('title');
         }
         refreshSummary(body);
       } catch(err) {
-        dirty.add(cell); cell.classList.add('is-invalid'); cell.title = 'Chưa lưu: '+err.message;
-        status.textContent = 'Có ô chưa lưu. Chọn lại ô và chuyển sang ô khác để thử lại.';
+        saved.delete(cell);
+        const message = err.name === 'AbortError' || err instanceof TypeError
+          ? 'Chưa xác nhận được kết quả. Kiểm tra kết nối rồi thử lưu lại.'
+          : err instanceof SyntaxError ? 'Phản hồi không hợp lệ. Hãy thử lưu lại.' : err.message;
+        dirty.add(cell); failures.set(cell,message);
+        cell.classList.add('is-invalid'); cell.title = 'Chưa lưu: '+message;
       } finally {
         if (inflight.get(cell) === value) inflight.delete(cell);
-        pending--;
-        if (!pending && !dirty.size) status.textContent = 'Đã lưu';
-        else if (!pending && dirty.size) status.textContent = 'Có ô chưa lưu. Vui lòng kiểm tra hoặc thử lại.';
+        pending--; report();
       }
     });
   }
+  retry.addEventListener('click', () => [...dirty].forEach(save));
   cells.forEach(cell => {
     cell.addEventListener('input', () => {
-      dirty.add(cell); status.textContent = 'Chưa lưu';
+      clearTimeout(timers.get(cell));
+      dirty.add(cell); failures.delete(cell); report();
+      timers.set(cell, setTimeout(() => save(cell), 800));
     });
     cell.addEventListener('blur', () => save(cell));
     cell.addEventListener('keydown', event => {
