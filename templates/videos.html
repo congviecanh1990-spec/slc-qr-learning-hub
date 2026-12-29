@@ -177,6 +177,13 @@
     </div>
   </form>
 
+  <form id="downloadAllVideoQrs" method="post" action="{{ url_for('download_selected_video_qrs') }}" hidden>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="return_query" value="{{ library_return_query }}">
+    {# Tải tất cả QR thuộc những video đã gán môn, không cần tích hay chọn môn. #}
+    <input type="hidden" name="download_scope" value="all_assigned">
+  </form>
+
   <form method="post" action="{{ url_for('assign_videos_to_course') }}"
         id="assignVideoForm" data-user-id="{{ me.id }}" data-video-total="{{ video_total }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -185,8 +192,6 @@
     <input type="hidden" name="status" value="{{ status }}">
     <input type="hidden" name="assignment" value="{{ assignment }}">
     <input type="hidden" name="playlist_id" value="{{ playlist_filter_id or '' }}">
-    {# Tải tất cả QR thuộc những video đã gán môn, không cần tích hay chọn môn. #}
-    <input type="hidden" name="download_scope" value="all_assigned">
     <div class="card shadow-sm mb-3">
       <div class="card-body d-grid gap-2 bulk-actions-layout" style="grid-template-columns:minmax(210px, 1fr) minmax(0, 2fr);align-items:end">
         <div class="bulk-course-control">
@@ -201,7 +206,7 @@
                 formaction="{{ url_for('bulk_create_selected_video_qrs') }}"
                 {{ 'disabled' if not courses else '' }}>Tạo QR cho video đã gán môn</button>
         <button type="submit" class="btn btn-outline-success"
-                formaction="{{ url_for('download_selected_video_qrs') }}"
+                form="downloadAllVideoQrs"
                 {{ 'disabled' if not courses else '' }}>Tải tất cả QR đã tạo</button>
         </div><div class="d-flex flex-wrap gap-2 bulk-unassign-actions">
       <button type="submit" class="btn btn-outline-danger" formaction="{{ url_for('bulk_unassign_library_videos', scope='selected') }}" formnovalidate data-unassign-scope="selected" data-unassign-kind="video" {{ 'disabled' if not courses else '' }}>Bỏ gán môn học cho video đã chọn</button>
