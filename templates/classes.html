@@ -1,5 +1,12 @@
 {% extends 'base.html' %}
 {% block content %}
+{% macro import_result(cls) %}
+  {% if request.args.get('uploaded') == cls.id|string %}
+    {% for category,message in get_flashed_messages(with_categories=true) %}
+      <div class="alert alert-{{ category }} py-2 small" role="status">{{ message }}</div>
+    {% endfor %}
+  {% endif %}
+{% endmacro %}
 <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-4">
   <div>
     <h2 class="mb-1">{{ 'Quản lý lớp & sinh viên' if me.role == 'admin' and not own_classes else ('Danh sách lớp đang dạy' if teaching_only else 'Lớp chủ nhiệm') }}</h2>
@@ -168,6 +175,15 @@
             <td>{{ item.course_names | join(', ') }}</td>
             <td class="text-center">{{ item.current_size }}</td>
             <td>
+              {{ import_result(cls) }}
+              {% if item.pending %}
+              <details class="small mb-2">
+                <summary class="fw-semibold text-warning-emphasis">Chờ hiệu lực ({{ item.pending|length }}) · từ {{ item.pending[0].started_on.strftime('%d/%m/%Y') }}</summary>
+                {% for e in item.pending %}
+                <div>{{ e.student.student_code }} — {{ e.student.full_name }} · {{ e.started_on.strftime('%d/%m/%Y') }}</div>
+                {% endfor %}
+              </details>
+              {% endif %}
               <details>
                 <summary class="text-primary fw-semibold">Xem danh sách SV ({{ item.current_size }})</summary>
                 <div class="mt-2">
@@ -208,14 +224,14 @@
               {% endif %}
               {% if item.can_seed %}
               <details class="mt-2">
-                <summary class="text-primary fw-semibold">{{ 'Tải Excel bổ sung' if item.student_rows else 'Tải danh sách SV ban đầu từ Excel' }}</summary>
-                <form method="post" enctype="multipart/form-data" action="{{ url_for('upload_class_students', class_id=cls.id) }}" class="mt-2 d-grid gap-2">
+                <summary class="text-primary fw-semibold">{{ 'Tải Excel bổ sung' if item.student_rows or item.pending else 'Tải danh sách SV ban đầu từ Excel' }}</summary>
+                <form method="post" enctype="multipart/form-data" action="{{ url_for('upload_class_students', class_id=cls.id) }}" data-roster-today="{{ today.isoformat() }}" class="mt-2 d-grid gap-2">
                   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                   <label class="form-label mb-0 small fw-semibold">Tệp Excel (.xlsx)</label>
                   <input class="form-control form-control-sm" type="file" name="student_file" accept=".xlsx" required>
                   <label class="form-label mb-0 small fw-semibold">Ngày bắt đầu có hiệu lực</label>
                   <input class="form-control form-control-sm" type="date" name="effective_date" value="{{ today.isoformat() }}" required>
-                  <button class="btn btn-primary btn-sm">Tải lên và bổ sung</button>
+                  <button class="btn btn-primary btn-sm">{{ "Tải lên và bổ sung" if item.student_rows or item.pending else "Tải danh sách ban đầu" }}</button>
                 </form>
               </details>
               <details class="mt-2"><summary class="text-primary small">Thêm một sinh viên</summary>
@@ -264,13 +280,14 @@
       </div>
     </div>
     <div class="card-body">
+      {{ import_result(cls) }}
       {% if not teaching_only or item.can_seed %}
       {% if teaching_only %}<div class="alert alert-info">Lớp chưa có danh sách SV. Là giảng viên đang dạy lớp, bạn được phép nhập danh sách ban đầu một lần; sau đó GVCN phụ trách cập nhật biến động.</div>{% endif %}
       <div class="row g-3 mb-4">
         <div class="col-lg-7">
           <div class="border rounded p-3 h-100">
             <div class="fw-bold mb-2">Tải danh sách sinh viên từ Excel</div>
-            <form method="post" enctype="multipart/form-data" action="{{ url_for('upload_class_students', class_id=cls.id) }}" class="row g-2">
+            <form method="post" enctype="multipart/form-data" action="{{ url_for('upload_class_students', class_id=cls.id) }}" data-roster-today="{{ today.isoformat() }}" class="row g-2">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <div class="col-md-7"><label class="form-label fw-bold">Tệp Excel</label><input class="form-control form-control-sm" type="file" name="student_file" accept=".xlsx" required></div>
               <div class="col-md-5"><label class="form-label fw-bold">Ngày bắt đầu có hiệu lực</label><input class="form-control form-control-sm" type="date" name="effective_date" value="{{ today.isoformat() }}" required></div>
@@ -345,6 +362,24 @@
   {% endif %}
 {% endif %}
 <script>
+document.querySelectorAll('form[data-roster-today]').forEach(form => {
+  const date = form.elements.effective_date;
+  const note = document.createElement('div');
+  note.className = 'small text-warning-emphasis';
+  note.setAttribute('role','status');
+  date.after(note);
+  function update() {
+    note.textContent = date.value > form.dataset.rosterToday
+      ? 'SV sẽ ở mục Chờ hiệu lực đến ngày ' + date.value.split('-').reverse().join('/') + '. Sĩ số hiện tại chưa tăng.'
+      : '';
+  }
+  date.addEventListener('input', update);
+  update();
+  form.addEventListener('submit', event => {
+    update();
+    if (note.textContent && !window.confirm(note.textContent + ' Tiếp tục tải lên?')) event.preventDefault();
+  });
+});
 document.querySelectorAll('.roster-replace-form').forEach(form => {
   const file = form.querySelector('[name="student_file"]');
   const result = form.querySelector('.roster-result');
