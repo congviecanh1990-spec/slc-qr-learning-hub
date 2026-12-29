@@ -28,7 +28,8 @@
             <div class="mt-1 text-muted">Mã GV: <strong>{{ me.lecturer_code or 'Chưa được cấp' }}</strong></div>
           {% endif %}
         </div>
-        <a class="btn btn-outline-secondary btn-sm" href="{{ url_for('logout') }}">Đăng xuất</a>
+        {% if me.profile_completed %}<a class="btn btn-outline-primary btn-sm text-nowrap" href="{{ url_for('edit_profile') }}">Hồ sơ cá nhân</a>{% endif %}
+          <a class="btn btn-outline-secondary btn-sm" href="{{ url_for('logout') }}">Đăng xuất</a>
       </div>
       {% endif %}
     </div>
@@ -64,6 +65,7 @@
         <div class="d-lg-none small border-top pt-2 mt-2">
           <span class="fw-semibold">{{ me.name or me.email }}</span> · {{ 'Quản trị viên' if me.role == 'admin' else 'Giảng viên' }}
           {% if me.lecturer_code %}<span class="ms-2">Mã GV: <strong>{{ me.lecturer_code or 'Chưa được cấp' }}</strong></span>{% endif %}
+          {% if me.profile_completed %}<a class="btn btn-outline-primary btn-sm text-nowrap" href="{{ url_for('edit_profile') }}">Hồ sơ cá nhân</a>{% endif %}
           <a class="btn btn-outline-secondary btn-sm ms-2" href="{{ url_for('logout') }}">Đăng xuất</a>
         </div>
       </div>
