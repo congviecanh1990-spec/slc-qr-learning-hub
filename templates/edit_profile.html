@@ -1,0 +1,116 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="mx-auto" style="max-width:900px">
+  <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+    <h2 class="mb-0">{{ 'Hồ sơ cá nhân' if own else 'Chỉnh sửa khoa và bộ môn' }}</h2>
+    <a href="{{ url_for('index' if own else 'lecturers_page') }}" class="btn btn-outline-secondary btn-sm">Quay lại</a>
+  </div>
+  <form id="profile-form" method="post" class="card shadow-sm">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="snapshot" value="{{ snapshot }}">
+    <div class="card-body p-md-4">
+      <div class="row g-3">
+        <div class="col-md-7">
+          <label for="full-name" class="form-label fw-semibold">Họ và tên</label>
+          <input class="form-control" id="full-name" name="full_name" value="{{ person.name }}" maxlength="255" {{ 'required minlength=2' if own else 'readonly' }}>
+        </div>
+        <div class="col-md-5"><div class="fw-semibold mb-2">Mã giảng viên</div>{{ person.lecturer_code or 'Chưa cấp' }}</div>
+        <div class="col-md-7"><div class="fw-semibold">Email</div><span class="text-break">{{ person.email }}</span></div>
+        <div class="col-md-5"><div class="fw-semibold">Vai trò</div>{{ 'Quản trị viên' if person.role == 'admin' else 'Giảng viên' }}</div>
+        <div class="col-md-7"><div class="fw-semibold">Lớp chủ nhiệm</div>{{ homerooms|map(attribute='name')|join(', ') or 'Chưa phân công' }}</div>
+        <div class="col-md-5"><div class="fw-semibold">Nhóm chuyên môn</div>{{ {'it':'Công nghệ thông tin','other':'Khác CNTT'}.get(person.professional_group,'Chưa xác định') }}</div>
+      </div>
+      <hr class="my-4">
+      <div class="row g-3">
+      {% for field,label,value,options in [('faculty_name','Khoa',faculty,faculties),('department_name','Bộ môn',department,departments)] %}
+        <div class="col-md-6">
+          <label for="{{ field }}" class="form-label fw-semibold">{{ label }}</label>
+          <input id="{{ field }}" class="form-control" name="{{ field }}" list="{{ field }}-list" autocomplete="off"
+                 maxlength="255" placeholder="Gõ để tìm trong danh mục" value="{{ value }}" {{ 'required' if value }}>
+          <datalist id="{{ field }}-list">{% for option in options %}<option value="{{ option }}"></option>{% endfor %}</datalist>
+        </div>
+      {% endfor %}
+      </div>
+      <p class="form-text mb-3">Chọn tên trong danh mục chung. Bộ môn thuộc khoa được ưu tiên gợi ý. Nếu thiếu tên, hãy liên hệ quản trị viên.</p>
+      <fieldset><legend class="fs-6 fw-bold">Phạm vi cập nhật</legend>
+        <label class="d-block mb-2"><input class="form-check-input me-2" type="radio" name="scope" value="profile" checked>Chỉ cập nhật hồ sơ cá nhân</label>
+        {% if courses %}
+        <label class="d-block mb-2"><input class="form-check-input me-2" type="radio" name="scope" value="all">Cập nhật hồ sơ và tất cả {{ courses|length }} môn học/mô đun đang quản lý</label>
+        <label class="d-block mb-2"><input class="form-check-input me-2" type="radio" name="scope" value="selected">Cập nhật hồ sơ và các môn học/mô đun được chọn</label>
+        <div class="border rounded p-3 mb-2" id="course-list">
+          {% for course in courses %}
+          <label class="d-block py-1"><input name="course_ids" type="checkbox" class="form-check-input me-2" value="{{ course.id }}">
+            {{ course.name }} <span class="text-muted small">({{ course.code }}) · {{ course.faculty_name or course.unit_name or '—' }} / {{ course.department_name or '—' }}</span></label>
+          {% endfor %}
+        </div>
+        <p class="form-text">Chỉ đồng bộ khoa và bộ môn. Môn đã ẩn, môn được chia sẻ và môn do giảng viên khác quản lý được giữ nguyên.</p>
+        {% else %}<p class="form-text">Chưa có môn học/mô đun đang quản lý.</p>{% endif %}
+      </fieldset>
+      <div aria-live="polite" id="profile-error" class="text-danger"></div>
+      <div class="d-flex justify-content-end gap-2 mt-3">
+        <a href="{{ url_for('index' if own else 'lecturers_page') }}" class="btn btn-light">Hủy</a>
+        <button type="submit" class="btn btn-primary">Lưu thay đổi</button>
+      </div>
+    </div>
+  </form>
+  {% if me.role == 'admin' %}
+  <details class="card mt-4 p-3">
+    <summary class="fw-semibold">Nhật ký thay đổi hồ sơ và môn học (50 thay đổi gần nhất)</summary>
+    <div class="table-responsive"><table class="table table-sm mt-3">
+      <thead><tr><th>Thời gian</th><th>Người sửa</th><th>Đối tượng</th><th>Thông tin</th><th>Trước</th><th>Sau</th></tr></thead>
+      <tbody>{% for stamp,editor,target,entry in history %}
+        <tr><td>{{ stamp }}</td><td>{{ editor }}</td><td>{{ target }}</td><td>{{ {'name':'Họ tên','faculty_name':'Khoa','department_name':'Bộ môn'}[entry.field] }}</td><td>{{ entry.old_value or '—' }}</td><td>{{ entry.new_value or '—' }}</td></tr>
+      {% else %}<tr><td colspan="6">Chưa có thay đổi.</td></tr>{% endfor %}</tbody>
+    </table></div>
+  </details>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const form = document.getElementById('profile-form');
+  const faculty = form.elements.faculty_name, dept = form.elements.department_name;
+  const groups = {{ departments|tojson }};
+  const list = document.getElementById('course-list');
+  const error = document.getElementById('profile-error');
+  const norm = s => s.trim().replace(/\s+/g,' ').toLocaleLowerCase('vi');
+  function suggest() {
+    const priority = key => groups[key].some(f => norm(f) === norm(faculty.value));
+    const keys = Object.keys(groups).sort((a,b) => Number(priority(b))-Number(priority(a)));
+    dept.list.replaceChildren(...keys.map(key => new Option(priority(key) ? 'Thuộc khoa đã chọn' : 'Danh mục chung', key)));
+  }
+  faculty.addEventListener('input', suggest);
+  suggest();
+  function refresh() {
+    if (list) list.hidden = form.elements.scope.value !== 'selected';
+    error.textContent = '';
+  }
+  form.addEventListener('change', refresh);
+  refresh();
+  form.addEventListener('submit', event => {
+    const scope = form.elements.scope.value;
+    const checked = form.querySelectorAll('[name=course_ids]:checked');
+    for (const input of [faculty, dept]) {
+      const match = Array.from(input.list.options).find(opt => norm(opt.value) === norm(input.value));
+      if (!match && (scope !== 'profile' || input.value.trim())) {
+        event.preventDefault();
+        error.textContent = 'Hãy chọn tên trong danh mục khoa và bộ môn.';
+        input.focus();
+        return;
+      }
+      if (match) input.value = match.value;
+    }
+    if (scope === 'selected' && !checked.length) {
+      event.preventDefault();
+      error.textContent = 'Hãy chọn ít nhất một môn học/mô đun.';
+      return;
+    }
+    const count = scope === 'all' ? {{ courses|length }} : (scope === 'selected' ? checked.length : 0);
+    const changes = [form.elements.full_name, faculty, dept].map((el,i) =>
+      ['Họ tên','Khoa','Bộ môn'][i] + '  ' + (el.defaultValue || '—') + ' → ' + (el.value || '—'));
+    if (!window.confirm(['Xác nhận lưu hồ sơ?', ...changes, count ? 'Đồng bộ ' + count + ' môn học/mô đun.' : 'Chỉ cập nhật hồ sơ.'].join('\n'))) event.preventDefault();
+  });
+})();
+</script>
+{% endblock %}
