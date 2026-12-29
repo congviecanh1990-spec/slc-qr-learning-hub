@@ -7,11 +7,23 @@ cho SV trong phạm vi giảng viên; học phần chưa gắn video không tín
 """
 from collections import defaultdict
 from datetime import date
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, select
 from models import (
     db, User, Course, CourseClass, SchoolClass, ClassEnrollment, Student,
     QrCode, ScanLog, WatchSession, CourseVideo, CoursePlaylist, PlaylistVideo,
 )
+
+
+def current_teaching_pair(event):
+    """Match the recorded course and class together, never the QR's new target."""
+    return (select(CourseClass.id).select_from(CourseClass)
+            .join(Course, Course.id == CourseClass.course_id)
+            .join(SchoolClass, SchoolClass.id == CourseClass.school_class_id)
+            .where(CourseClass.course_id == event.course_id,
+                   SchoolClass.code == event.class_code,
+                   Course.active.is_(True), CourseClass.active.is_(True),
+                   SchoolClass.active.is_(True))
+            .correlate_except(CourseClass, Course, SchoolClass).exists())
 
 
 def lecturer_usage_rows(user, threshold: float, today: date):
@@ -153,7 +165,7 @@ def lecturer_usage_rows(user, threshold: float, today: date):
                 possible = student_course_classes[uid].get((code, cid), set())
                 inferred_class_code = next(iter(possible)) if len(possible) == 1 else None
             matches_course_class = (cid, inferred_class_code) in course_class_codes.get(uid, set())
-            matches_own_qr = (qr_owner == uid and inferred_class_code in class_codes_by_user[uid])
+            matches_own_qr = (cid is None and qr_owner == uid and inferred_class_code in class_codes_by_user[uid])
             if matches_course_class or matches_own_qr:
                 scanned[uid].add(code)
                 if success:
@@ -167,7 +179,7 @@ def lecturer_usage_rows(user, threshold: float, today: date):
     if relevant_videos:
         completed_video_pairs = set(
             db.session.query(WatchSession.participant_code, WatchSession.video_id)
-            .filter(WatchSession.role == "SV",
+            .filter(WatchSession.role == "SV", current_teaching_pair(WatchSession),
                     WatchSession.video_id.in_(relevant_videos),
                     WatchSession.duration_seconds > 0,
                     WatchSession.estimated_watch_seconds > 0,
