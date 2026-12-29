@@ -25,13 +25,22 @@
       {% for field,label,value,options in [('faculty_name','Khoa',faculty,faculties),('department_name','Bộ môn',department,departments)] %}
         <div class="col-md-6">
           <label for="{{ field }}" class="form-label fw-semibold">{{ label }}</label>
-          <input id="{{ field }}" class="form-control" name="{{ field }}" list="{{ field }}-list" autocomplete="off"
-                 maxlength="255" placeholder="Gõ để tìm trong danh mục" value="{{ value }}" {{ 'required' if value }}>
-          <datalist id="{{ field }}-list">{% for option in options %}<option value="{{ option }}"></option>{% endfor %}</datalist>
+          <select id="{{ field }}" name="{{ field }}" class="form-select" {{ 'required' if value }}>
+            {% if not value %}<option value="">— Chọn {{ label|lower }} —</option>{% endif %}
+            {% for option in options %}
+            <option value="{{ option }}" {{ 'selected' if option.casefold() == value.casefold() }}>{{ option }}</option>
+            {% endfor %}
+            <option value="__new__">＋ Nhập mới {{ label|lower }}</option>
+          </select>
+          <div id="box_{{ field }}" class="mt-2" hidden>
+            <label class="form-label small" for="new_{{ field }}">Tên {{ label|lower }} mới</label>
+            <input id="new_{{ field }}" name="new_{{ field }}" class="form-control" maxlength="255" disabled
+                   placeholder="Nhập tên {{ label|lower }} mới" autocomplete="off">
+          </div>
         </div>
       {% endfor %}
       </div>
-      <p class="form-text mb-3">Chọn tên trong danh mục chung. Bộ môn thuộc khoa được ưu tiên gợi ý. Nếu thiếu tên, hãy liên hệ quản trị viên.</p>
+      <p class="form-text mb-3">Nếu chưa có tên trong danh sách, chọn “Nhập mới” ở cuối danh sách. Tên mới sẽ được thêm vào danh mục chung khi lưu hồ sơ.</p>
       <fieldset><legend class="fs-6 fw-bold">Phạm vi cập nhật</legend>
         <label class="d-block mb-2"><input class="form-check-input me-2" type="radio" name="scope" value="profile" checked>Chỉ cập nhật hồ sơ cá nhân</label>
         {% if courses %}
@@ -74,13 +83,46 @@
   const groups = {{ departments|tojson }};
   const list = document.getElementById('course-list');
   const error = document.getElementById('profile-error');
-  const norm = s => s.trim().replace(/\s+/g,' ').toLocaleLowerCase('vi');
-  function suggest() {
-    const priority = key => groups[key].some(f => norm(f) === norm(faculty.value));
-    const keys = Object.keys(groups).sort((a,b) => Number(priority(b))-Number(priority(a)));
-    dept.list.replaceChildren(...keys.map(key => new Option(priority(key) ? 'Thuộc khoa đã chọn' : 'Danh mục chung', key)));
+  const norm = s => s.normalize('NFC').trim().replace(/\s+/g,' ').toLocaleLowerCase('vi');
+  const initial = [form.elements.full_name.value, faculty.value, dept.value];
+  const fields = [faculty, dept];
+  const extra = field => form.elements['new_' + field.name];
+  const options = field => Array.from(field.options).filter(opt => opt.value && opt.value !== '__new__');
+  function value(field) {
+    if (field.value !== '__new__') return field.value;
+    const raw = extra(field).value.trim().replace(/\s+/g,' ');
+    const match = options(field).find(opt => norm(opt.value) === norm(raw));
+    return match ? match.value : raw;
   }
-  faculty.addEventListener('input', suggest);
+  function suggest() {
+    const current = dept.value;
+    const selectedFaculty = norm(value(faculty));
+    const priority = opt => groups[opt.value].some(f => norm(f) === selectedFaculty);
+    const sorted = options(dept).sort((a,b) => Number(priority(b))-Number(priority(a)) ||
+      a.value.localeCompare(b.value,'vi'));
+    const end = dept.querySelector('option[value="__new__"]');
+    for (const opt of sorted) dept.insertBefore(opt, end);
+    dept.value = current;
+  }
+  for (const field of fields) {
+    const input = extra(field);
+    function toggle() {
+      const adding = field.value === '__new__';
+      document.getElementById('box_' + field.name).hidden = !adding;
+      input.disabled = !adding;
+      input.required = adding;
+    }
+    toggle();
+    field.addEventListener('change', () => {
+      toggle();
+      if (field === faculty) suggest();
+      if (!input.disabled) input.focus();
+    });
+    input.addEventListener('input', () => {
+      error.textContent = '';
+      if (field === faculty) suggest();
+    });
+  }
   suggest();
   function refresh() {
     if (list) list.hidden = form.elements.scope.value !== 'selected';
@@ -91,15 +133,13 @@
   form.addEventListener('submit', event => {
     const scope = form.elements.scope.value;
     const checked = form.querySelectorAll('[name=course_ids]:checked');
-    for (const input of [faculty, dept]) {
-      const match = Array.from(input.list.options).find(opt => norm(opt.value) === norm(input.value));
-      if (!match && (scope !== 'profile' || input.value.trim())) {
+    for (const field of fields) {
+      if (!value(field) && (scope !== 'profile' || field.value === '__new__')) {
         event.preventDefault();
-        error.textContent = 'Hãy chọn tên trong danh mục khoa và bộ môn.';
-        input.focus();
+        error.textContent = 'Hãy chọn hoặc nhập tên khoa và bộ môn.';
+        (field.value === '__new__' ? extra(field) : field).focus();
         return;
       }
-      if (match) input.value = match.value;
     }
     if (scope === 'selected' && !checked.length) {
       event.preventDefault();
@@ -107,8 +147,8 @@
       return;
     }
     const count = scope === 'all' ? {{ courses|length }} : (scope === 'selected' ? checked.length : 0);
-    const changes = [form.elements.full_name, faculty, dept].map((el,i) =>
-      ['Họ tên','Khoa','Bộ môn'][i] + '  ' + (el.defaultValue || '—') + ' → ' + (el.value || '—'));
+    const changes = [form.elements.full_name.value, value(faculty), value(dept)].map((val,i) =>
+      ['Họ tên','Khoa','Bộ môn'][i] + '  ' + (initial[i] || '—') + ' → ' + (val || '—'));
     if (!window.confirm(['Xác nhận lưu hồ sơ?', ...changes, count ? 'Đồng bộ ' + count + ' môn học/mô đun.' : 'Chỉ cập nhật hồ sơ.'].join('\n'))) event.preventDefault();
   });
 })();
