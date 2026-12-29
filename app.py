@@ -603,17 +603,22 @@ def student_code_tail(code) -> str:
     return match.group(1) if match else "—"
 
 
+def roster_today():
+    """Vietnam calendar day for student enrollment, attendance and QR access."""
+    return utcnow().astimezone(timezone(timedelta(hours=7))).date()
+
+
 def enrollment_active_on(enrollment: ClassEnrollment, on_date: date) -> bool:
     return bool(enrollment.started_on <= on_date and (enrollment.ended_on is None or enrollment.ended_on > on_date))
 
 
 def class_size_at(school_class: SchoolClass, on_date: date | None = None) -> int:
-    on_date = on_date or utcnow().date()
+    on_date = on_date or roster_today()
     return len({e.student_id for e in school_class.enrollments if enrollment_active_on(e, on_date)})
 
 
 def student_current_status_in_class(student: Student, school_class: SchoolClass, on_date: date | None = None):
-    on_date = on_date or utcnow().date()
+    on_date = on_date or roster_today()
     rows = sorted((e for e in student.enrollments if e.school_class_id == school_class.id), key=lambda e: (e.started_on, e.id), reverse=True)
     for e in rows:
         if enrollment_active_on(e, on_date):
@@ -755,7 +760,7 @@ def change_class_state(actor, cid, form):
         raise ValueError("Trạng thái lớp đã thay đổi. Vui lòng kiểm tra lại.")
     if class_assignments(cid).first():
         raise ValueError("Lớp còn môn học đang sử dụng. Hãy kiểm tra lại phân công.")
-    today = utcnow().date()
+    today = roster_today()
     if mode == "restore":
         if any(name.strip().casefold() == cls.name.strip().casefold() for name, in
                db.session.query(SchoolClass.name).filter(SchoolClass.active.is_(True))):
@@ -816,7 +821,7 @@ def can_manage_school_class(user: User, school_class: SchoolClass) -> bool:
 
 
 def active_enrollments_for_student(student: Student, on_date: date | None = None):
-    on_date = on_date or utcnow().date()
+    on_date = on_date or roster_today()
     return [e for e in student.enrollments if e.school_class.active and enrollment_active_on(e, on_date)]
 
 
@@ -825,7 +830,7 @@ def resolve_student_class_for_qr(student_code: str, qr: QrCode, on_date: date | 
 
     Nếu QR thuộc môn học/ mô đun, SV phải đang thuộc một lớp được gán cho môn học/ mô đun đó.
     """
-    on_date = on_date or utcnow().date()
+    on_date = on_date or roster_today()
     code = normalize_student_code(student_code)
     student = Student.query.filter_by(student_code=code).first()
     if not student:
@@ -857,7 +862,7 @@ def eligible_classes_for_qr(qr: QrCode):
 
 def current_students_in_class(school_class: SchoolClass, on_date: date | None = None):
     """Danh sách SV đang học, không lấy SV đã bảo lưu/nghỉ/chuyển lớp."""
-    on_date = on_date or utcnow().date()
+    on_date = on_date or roster_today()
     rows = (Student.query.join(ClassEnrollment, ClassEnrollment.student_id == Student.id)
             .filter(ClassEnrollment.school_class_id == school_class.id,
                     ClassEnrollment.started_on <= on_date,
@@ -876,7 +881,7 @@ def analytics_students_for_filters(user: User, course_id: int | None = None,
     Không suy ra SV học một môn chỉ từ lịch sử xem; dùng danh sách lớp
     hiện hành và quan hệ CourseClass đang hoạt động.
     """
-    today = utcnow().date()
+    today = roster_today()
     query = (Student.query
         .join(ClassEnrollment, ClassEnrollment.student_id == Student.id)
         .join(SchoolClass, SchoolClass.id == ClassEnrollment.school_class_id)
@@ -5618,7 +5623,7 @@ def register_routes(app):
                                                   school_class_id=selected_class.id, active=True).first():
                 pending_notice = "Lớp chưa được gán cho môn học/mô đun của học liệu đã chọn."
             else:
-                today = utcnow().date()
+                today = roster_today()
                 roster = (db.session.query(Student).join(ClassEnrollment, ClassEnrollment.student_id == Student.id)
                           .filter(ClassEnrollment.school_class_id == selected_class.id,
                                   ClassEnrollment.started_on <= today,
@@ -5802,7 +5807,7 @@ def register_routes(app):
         sv_nav = dict(all_args)
         # Thống kê GV luôn dựa trên phân công hiện hành, không lấy 5 dòng nhật ký.
         # Chỉ truy vấn khi render phần thống kê hoặc xuất riêng danh sách GV.
-        lecturer_rows = (lecturer_usage_rows(user, current_app.config["COMPLETION_THRESHOLD"], utcnow().date())
+        lecturer_rows = (lecturer_usage_rows(user, current_app.config["COMPLETION_THRESHOLD"], roster_today())
                          if user.role == "admin" and export_section in {"", "lecturers"} else [])
         if export_section == "lecturers" and user.role != "admin":
             abort(403)
@@ -5924,7 +5929,7 @@ def register_routes(app):
                          Course.active.is_(True))
                 .order_by(Course.name).all())
             pending = sorted((e for e in cls.enrollments
-                              if e.started_on > utcnow().date() and (not e.ended_on or e.ended_on > e.started_on)),
+                              if e.started_on > roster_today() and (not e.ended_on or e.ended_on > e.started_on)),
                              key=lambda e: (e.started_on, e.student.full_name))
             class_rows.append({"class": cls, "current_size": class_size_at(cls), "pending": pending,
                                "course_names": [c.name for c in taught_courses],
@@ -5932,12 +5937,12 @@ def register_routes(app):
                                "has_assigned_courses": any(c.owner_id != user.id for c in taught_courses),
                                "student_rows": sorted(
                                    {e.student.id: e.student for e in cls.enrollments
-                                    if enrollment_active_on(e, utcnow().date())}.values(),
+                                    if enrollment_active_on(e, roster_today())}.values(),
                                    key=lambda st: (st.full_name.casefold(), st.student_code)),
                                "can_correct": can_correct_teaching_roster(user, cls),
                                "can_seed": can_seed_school_class(user, cls)})
         return render_template("classes.html", class_rows=class_rows, lecturers=[],
-                               status_labels=STUDENT_STATUS_LABELS, today=utcnow().date(),
+                               status_labels=STUDENT_STATUS_LABELS, today=roster_today(),
                                own_classes=True, teaching_only=True)
 
     @app.post("/classes/<int:class_id>/lifecycle")
@@ -5996,7 +6001,7 @@ def register_routes(app):
         if not classes:
             flash("Tài khoản của bạn chưa khai báo lớp chủ nhiệm.", "info")
             return redirect(url_for("index"))
-        today = utcnow().date()
+        today = roster_today()
         rows = []
         for cls in classes:
             latest = {}
@@ -6016,7 +6021,7 @@ def register_routes(app):
     @login_required
     def classes_page():
         user = current_user()
-        today = utcnow().date()
+        today = roster_today()
         class_rows = []
 
         if user.role == "admin":
@@ -6126,11 +6131,11 @@ def register_routes(app):
             return redirect(url_for("classes_page"))
         effective_text = (request.form.get("effective_date") or "").strip()
         try:
-            effective = date.fromisoformat(effective_text) if effective_text else utcnow().date()
+            effective = date.fromisoformat(effective_text) if effective_text else roster_today()
         except ValueError:
             flash("Ngày chuyển giao không hợp lệ.", "warning")
             return redirect(url_for("classes_page"))
-        if effective > utcnow().date():
+        if effective > roster_today():
             flash("Vui lòng chọn ngày có hiệu lực không muộn hơn hôm nay để chuyển giao ngay.", "warning")
             return redirect(url_for("classes_page"))
         if school_class.homeroom_teacher_id != (teacher.id if teacher else None):
@@ -6192,7 +6197,7 @@ def register_routes(app):
 
     def roster_current(cls):
         return {e.student.student_code: e.student for e in cls.enrollments
-                if enrollment_active_on(e, utcnow().date())}
+                if enrollment_active_on(e, roster_today())}
 
     def roster_strict_excel(upload):
         from openpyxl import load_workbook
@@ -6256,7 +6261,7 @@ def register_routes(app):
                 blockers.append(f"{code}: đã có lịch sử sử dụng.")
         for code in added:
             st = Student.query.filter_by(student_code=code).first()
-            if st and any(e.school_class.active and (e.ended_on is None or e.ended_on > utcnow().date()) for e in st.enrollments):
+            if st and any(e.school_class.active and (e.ended_on is None or e.ended_on > roster_today()) for e in st.enrollments):
                 blockers.append(f"{code}: đã có liên kết lớp hiện tại hoặc tương lai.")
             elif st and st.full_name != desired[code]:
                 blockers.append(f"{code}: họ tên khác hồ sơ đã có.")
@@ -6350,7 +6355,7 @@ def register_routes(app):
                 audit_edit(user, "student", st.id, "full_name", st.full_name, desired[code])
                 st.full_name = desired[code]
             for code in added:
-                if add_student_to_school_class(cls, code, desired[code], utcnow().date()) != "added":
+                if add_student_to_school_class(cls, code, desired[code], roster_today()) != "added":
                     raise ValueError(f"Không thể thêm {code}.")
             db.session.commit()
             return jsonify(ok=True, message=f"Đã cập nhật: thêm {len(added)}, loại {len(removed)}, sửa tên {len(renamed)}. Sĩ số {len(desired)}.")
@@ -6373,9 +6378,7 @@ def register_routes(app):
             return redirect(url_for("my_classes_page") if SchoolClass.query.filter_by(homeroom_teacher_id=user.id).first() else url_for("teaching_classes_page"))
         destination = class_management_url(user, school_class).replace("#lop-", f"?uploaded={class_id}#lop-")
         try:
-            effective_text = (request.form.get("effective_date") or "").strip()
-            today = utcnow().date()
-            effective_date = date.fromisoformat(effective_text) if effective_text else today
+            today = roster_today()
             rows = read_students_from_excel(request.files.get("student_file"))
             roster_lock()
             db.session.expire_all()
@@ -6385,7 +6388,7 @@ def register_routes(app):
             added = already = 0
             conflicts = []
             for code, name in rows.items():
-                result = add_student_to_school_class(school_class, code, name, effective_date)
+                result = add_student_to_school_class(school_class, code, name, today)
                 if result == "added":
                     added += 1
                 elif result == "already":
@@ -6395,10 +6398,7 @@ def register_routes(app):
             db.session.commit()
             msg = (f"Lớp {school_class.code} · Đọc {len(rows)} SV, thêm {added}, "
                    f"đã có {already}, vướng lịch học {len(conflicts)}.")
-            if effective_date > today and (added or already):
-                msg += f" Danh sách có hiệu lực từ {effective_date:%d/%m/%Y}. SV chờ hiệu lực chưa tính vào sĩ số đang học."
-            else:
-                msg += f" Sĩ số đang học {class_size_at(school_class, today)}."
+            msg += f" Sĩ số đang học {class_size_at(school_class, today)}."
             flash(msg, "success" if added else "warning")
             if conflicts:
                 flash("Không thêm vì trùng thời gian học. " + " • ".join(conflicts[:8]), "warning")
@@ -6421,13 +6421,11 @@ def register_routes(app):
             return redirect(url_for("my_classes_page") if SchoolClass.query.filter_by(homeroom_teacher_id=user.id).first() else url_for("teaching_classes_page"))
         code = normalize_student_code(request.form.get("student_code", ""))
         name = (request.form.get("full_name") or "").strip()
-        effective_text = (request.form.get("effective_date") or "").strip()
         if not code or not name:
             flash("Vui lòng nhập mã sinh viên và họ tên.", "warning")
             return redirect(class_management_url(user, school_class))
         try:
-            effective_date = date.fromisoformat(effective_text) if effective_text else utcnow().date()
-            result = add_student_to_school_class(school_class, code, name, effective_date)
+            result = add_student_to_school_class(school_class, code, name, roster_today())
             if result.startswith("other:"):
                 raise ValueError(f"Sinh viên đang thuộc lớp {result.split(':',1)[1]} tại ngày hiệu lực. Hãy cập nhật trạng thái ở lớp cũ trước.")
             db.session.commit()
@@ -6451,7 +6449,7 @@ def register_routes(app):
         student = db.session.get(Student, student_id) or abort(404)
         enrollments = ClassEnrollment.query.filter_by(student_id=student_id).all()
         here = [e for e in enrollments if e.school_class_id == class_id]
-        if not any(enrollment_active_on(e, utcnow().date()) for e in here):
+        if not any(enrollment_active_on(e, roster_today()) for e in here):
             abort(404)
         action = request.form.get("action")
         old_code = student.student_code
@@ -6524,7 +6522,7 @@ def register_routes(app):
             flash("Vui lòng chọn trạng thái hợp lệ.", "warning")
             return redirect(class_management_url(user, school_class))
         try:
-            effective_date = date.fromisoformat(effective_text) if effective_text else utcnow().date()
+            effective_date = date.fromisoformat(effective_text) if effective_text else roster_today()
             active_here = next((e for e in student.enrollments if e.school_class_id == school_class.id and enrollment_active_on(e, effective_date)), None)
             if status == "dang_hoc":
                 if active_here:
