@@ -23,6 +23,7 @@
         <tr>
           <th class="text-nowrap">Mã định danh GV</th>
           <th>Họ và tên giảng viên</th>
+          <th>Khoa / Bộ môn</th>
           <th>Tên kênh YouTube</th>
           <th>Địa chỉ email</th>
           <th class="text-nowrap">Chức vụ</th>
@@ -38,6 +39,9 @@
             {% if u.lecturer_code %}<strong>{{ u.lecturer_code }}</strong>{% else %}<span class="text-muted">Chưa hoàn tất khai báo</span>{% endif %}
           </td>
           <td><strong>{{ u.name or 'Chưa cập nhật họ tên' }}</strong></td>
+          <td>{{ u.faculty_name or '—' }}<div class="small text-muted">{{ u.department_name or '—' }}</div>
+            {% if u.profile_completed %}<a class="btn btn-sm btn-outline-primary mt-1" href="{{ url_for('edit_profile', lecturer_id=u.id) }}">Chỉnh sửa</a>{% endif %}
+          </td>
           <td>{{ row.channel_name }}</td>
           <td class="text-nowrap">{{ u.email }}</td>
           <td><span class="badge {{ 'text-bg-danger' if u.role == 'admin' else ('text-bg-primary' if row.position == 'Giảng viên kiêm GVCN' else 'text-bg-secondary') }}">{{ row.position }}</span></td>
@@ -68,7 +72,7 @@
           </td>
         </tr>
         {% else %}
-        <tr><td colspan="7" class="text-center text-muted py-4">Chưa có tài khoản nào trong hệ thống.</td></tr>
+        <tr><td colspan="8" class="text-center text-muted py-4">Chưa có tài khoản nào trong hệ thống.</td></tr>
         {% endfor %}
       </tbody>
     </table>
