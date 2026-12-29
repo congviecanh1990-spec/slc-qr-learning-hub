@@ -5923,7 +5923,10 @@ def register_routes(app):
                              and_(CourseClass.assigned_lecturer_id.is_(None), Course.owner_id == user.id)),
                          Course.active.is_(True))
                 .order_by(Course.name).all())
-            class_rows.append({"class": cls, "current_size": class_size_at(cls),
+            pending = sorted((e for e in cls.enrollments
+                              if e.started_on > utcnow().date() and (not e.ended_on or e.ended_on > e.started_on)),
+                             key=lambda e: (e.started_on, e.student.full_name))
+            class_rows.append({"class": cls, "current_size": class_size_at(cls), "pending": pending,
                                "course_names": [c.name for c in taught_courses],
                                "can_remove": any(c.owner_id == user.id for c in taught_courses),
                                "has_assigned_courses": any(c.owner_id != user.id for c in taught_courses),
@@ -6155,31 +6158,12 @@ def register_routes(app):
         return send_file(bio, as_attachment=True, download_name="Mau_danh_sach_sinh_vien.xlsx", mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
     def read_students_from_excel(upload):
-        from openpyxl import load_workbook
-        wb = load_workbook(upload, read_only=True, data_only=True)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
-        if not rows:
-            raise ValueError("Tệp Excel không có dữ liệu.")
-        def clean_header(v):
-            s = unicodedata.normalize("NFD", str(v or "").strip().lower())
-            s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-            return re.sub(r"[^a-z0-9]+", " ", s).strip()
-        headers = [clean_header(v) for v in rows[0]]
-        code_idx = next((i for i,h in enumerate(headers) if h in {"ma sinh vien","ma sv","mssv","student code"}), None)
-        name_idx = next((i for i,h in enumerate(headers) if h in {"ho va ten","ho ten","ten sinh vien","full name"}), None)
-        if code_idx is None or name_idx is None:
-            raise ValueError("Tệp Excel cần có hai cột: “Mã sinh viên” và “Họ và tên”.")
-        result = []
-        seen = set()
-        for row in rows[1:]:
-            code = normalize_student_code(row[code_idx] if code_idx < len(row) else "")
-            name = str(row[name_idx] or "").strip() if name_idx < len(row) else ""
-            if not code or not name or code in seen:
-                continue
-            seen.add(code)
-            result.append((code, name[:255]))
-        return result
+        if not upload or not upload.filename.lower().endswith(".xlsx"):
+            raise ValueError("Vui lòng chọn tệp Excel .xlsx.")
+        raw = upload.read(5 * 1024 * 1024 + 1)
+        if len(raw) > 5 * 1024 * 1024:
+            raise ValueError("Tệp Excel vượt quá 5 MB.")
+        return roster_strict_excel(io.BytesIO(raw))
 
     def add_student_to_school_class(school_class, code, name, effective_date):
         student = Student.query.filter_by(student_code=code).first()
@@ -6192,6 +6176,10 @@ def register_routes(app):
             if e.school_class_id == school_class.id:
                 return "already"
             return f"other:{e.school_class.name}"
+        for future in student.enrollments:
+            if (future.school_class.active and future.started_on > effective_date
+                    and (not future.ended_on or future.ended_on > future.started_on)):
+                return f"other:{future.school_class.name} từ {future.started_on:%d/%m/%Y}"
         db.session.add(ClassEnrollment(school_class_id=school_class.id, student_id=student.id, started_on=effective_date))
         return "added"
 
@@ -6383,36 +6371,45 @@ def register_routes(app):
         if not can_seed_school_class(user, school_class):
             flash("Chỉ GVCN được cập nhật danh sách đã có. GV dạy lớp chỉ được nhập danh sách ban đầu nếu lớp chưa có SV.", "warning")
             return redirect(url_for("my_classes_page") if SchoolClass.query.filter_by(homeroom_teacher_id=user.id).first() else url_for("teaching_classes_page"))
-        upload = request.files.get("student_file")
-        effective_text = (request.form.get("effective_date") or "").strip()
-        if not upload or not upload.filename:
-            flash("Vui lòng chọn tệp Excel danh sách sinh viên.", "warning")
-            return redirect(class_management_url(user, school_class))
+        destination = class_management_url(user, school_class).replace("#lop-", f"?uploaded={class_id}#lop-")
         try:
-            effective_date = date.fromisoformat(effective_text) if effective_text else utcnow().date()
-            rows = read_students_from_excel(upload)
-            if not rows:
-                raise ValueError("Tệp Excel không có sinh viên hợp lệ. Vui lòng kiểm tra cột Mã sinh viên và Họ và tên.")
-            added = already = conflict = 0
+            effective_text = (request.form.get("effective_date") or "").strip()
+            today = utcnow().date()
+            effective_date = date.fromisoformat(effective_text) if effective_text else today
+            rows = read_students_from_excel(request.files.get("student_file"))
+            roster_lock()
+            db.session.expire_all()
+            school_class = SchoolClass.query.filter_by(id=class_id, active=True).first()
+            if not school_class or not can_seed_school_class(user, school_class):
+                raise ValueError("Lớp hoặc quyền nhập đã thay đổi. Hãy kiểm tra danh sách trước khi nhập lại.")
+            added = already = 0
             conflicts = []
-            for code, name in rows:
+            for code, name in rows.items():
                 result = add_student_to_school_class(school_class, code, name, effective_date)
-                if result == "added": added += 1
-                elif result == "already": already += 1
+                if result == "added":
+                    added += 1
+                elif result == "already":
+                    already += 1
                 else:
-                    conflict += 1
-                    conflicts.append(f"{code} đang thuộc {result.split(':',1)[1]}")
+                    conflicts.append(f"{code} — {result.split(':',1)[1]}")
             db.session.commit()
-            msg = f"Đã bổ sung {added} sinh viên vào lớp; {already} sinh viên đã có trong lớp"
-            if conflict:
-                msg += f"; {conflict} sinh viên chưa thêm do đang thuộc lớp khác"
-            flash(msg + ".", "success" if added or already else "warning")
+            msg = (f"Lớp {school_class.code} · Đọc {len(rows)} SV, thêm {added}, "
+                   f"đã có {already}, vướng lịch học {len(conflicts)}.")
+            if effective_date > today and (added or already):
+                msg += f" Danh sách có hiệu lực từ {effective_date:%d/%m/%Y}. SV chờ hiệu lực chưa tính vào sĩ số đang học."
+            else:
+                msg += f" Sĩ số đang học {class_size_at(school_class, today)}."
+            flash(msg, "success" if added else "warning")
             if conflicts:
-                flash("Cần kiểm tra: " + "; ".join(conflicts[:8]), "warning")
-        except Exception as exc:
+                flash("Không thêm vì trùng thời gian học. " + " • ".join(conflicts[:8]), "warning")
+        except ValueError as exc:
             db.session.rollback()
-            flash(f"Không đọc được danh sách sinh viên: {exc}", "danger")
-        return redirect(class_management_url(user, school_class))
+            flash(f"Chưa nhập danh sách. {exc}", "warning")
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception("Excel roster import failed for class %s", class_id)
+            flash("Không thể nhập danh sách. Kiểm tra tệp .xlsx và thử lại.", "danger")
+        return redirect(destination)
 
     @app.post("/classes/<int:class_id>/students/add")
     @login_required
